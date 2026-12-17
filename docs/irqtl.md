@@ -19,7 +19,7 @@ than this summary.
 | `queues` | Active, queued and failed model counts from each dispatcher. A historical failed attempt may have a verified replacement. |
 | `census` | Counts of accepted results, families without candidates, remaining families, unresolved failures and receipt errors. For each assay, accepted + no candidates + remaining must equal target. `publisher_verified` is the V4 observer's assessment. CloudCluster does no scientific validation. |
 | `capacity` | Raw slot balance, reported physical host count, zero caps in the maintenance registry, and independent workspace slots. Multiple lanes on the same host count once for physical host totals. |
-| `disk` | Expected and observed reporters, volume status counts and the smallest free-space margin above a configured floor, in GiB. The report omits outstanding write commitments. |
+| `disk` | Publisher's expected and observed host counts, independently counted `distinct_reporters`, volume status counts and the smallest free-space margin above a configured floor, in GiB. The report omits outstanding write commitments. |
 | `alerts` | Fixed diagnostic labels. `census.alerts` refers to the upstream alert count. Inspect the existing irQTL monitor privately for details. |
 
 **A positive slot balance cannot authorize an allocation.** The ledger sums
@@ -31,6 +31,20 @@ means at least one observed host has a zero cap. Missing host entries can
 indicate dynamic control. Other limits, owner locks, transfers, GPU grants,
 local work and cross-project holds are outside this check. Even a clean
 summary cannot establish that the host is idle or safe to reboot.
+
+Disk coverage is checked by physical host. One host can report several devices.
+The observer groups ledger lanes by the part preceding `::`, excludes
+`workspace-for-` entries and maps the coordinator's inventory alias to the
+ledger's local entry. It keeps the identities in memory and returns only totals
+and fixed diagnostic labels.
+
+Incomplete reports return `unknown` with `disk.incomplete`. A report claiming
+full coverage must contain the reported number of distinct physical hosts
+(`disk.reporter_count_mismatch`) and match the fresh ledger's physical roster
+(`disk.reporter_set_mismatch`). Either mismatch returns `unknown`. A missing
+or stale ledger also prevents a healthy assessment. The publisher counts
+devices once per host. Contradictory missing-host records, duplicate device
+identifiers on the same host and unusable reporter labels yield `disk.invalid`.
 
 ## Sources and freshness
 

@@ -120,6 +120,90 @@ class ObserverTest(unittest.TestCase):
         self.assertEqual("unknown", report["status"])
         self.assertCountEqual(["disk.incomplete", "ledger.host_count_mismatch"], report["alerts"])
 
+    def test_duplicate_reporter_cannot_hide_missing_host(self):
+        rows = self.reports["disk"]["filesystems"]
+        rows[1]["host"] = rows[0]["host"]
+        self.write("disk")
+        report = self.observe()
+        self.assertEqual("unknown", report["status"])
+        self.assertEqual(["disk.reporter_count_mismatch"], report["alerts"])
+        self.assertEqual(1, report["disk"]["distinct_reporters"])
+        self.assertEqual(2, report["disk"]["volumes"])
+
+    def test_equal_counts_cannot_hide_unregistered_host(self):
+        unexpected = "unregistered-private-name"
+        self.reports["disk"]["filesystems"][1]["host"] = unexpected
+        self.write("disk")
+        report = self.observe()
+        self.assertEqual("unknown", report["status"])
+        self.assertEqual(["disk.reporter_set_mismatch"], report["alerts"])
+        self.assertEqual(2, report["disk"]["distinct_reporters"])
+        self.assertNotIn(unexpected, json.dumps(report))
+
+    def test_inventory_alias_and_multiple_volumes_per_host(self):
+        ledger = self.reports["ledger"]["hosts"]
+        ledger["local::workspace"] = ledger.pop("other")
+        ledger["local::cpu"] = ledger["local::workspace"]
+        disk = self.reports["disk"]
+        first, second = disk["filesystems"]
+        first.update(device="8:16")
+        second.update(host="joehanes2", device="8:16", mount="/private-mount")
+        disk["filesystems"].append(dict(second, device="8:32", mount="/extra", free_gib=105))
+        disk.update(volumes=3, missing={})
+        self.write("ledger")
+        self.write("disk")
+        report = self.observe()
+        self.assertEqual("ok", report["status"])
+        self.assertEqual(2, report["capacity"]["physical_hosts"])
+        self.assertEqual(2, report["disk"]["distinct_reporters"])
+        self.assertEqual(3, report["disk"]["counts"]["ok"])
+        self.assertEqual(9, report["disk"]["min_margin_gib"])
+        for label in ("joehanes2", "local::cpu", "workspace-for-other", "/private-mount", "8:32"):
+            self.assertNotIn(label, json.dumps(report))
+
+    def test_partial_coverage_is_unknown_even_with_multiple_good_volumes(self):
+        disk = self.reports["disk"]
+        disk["filesystems"][1].update(host=self.secret, mount="/second")
+        disk.update(observed=1, missing={"other": self.secret})
+        self.write("disk")
+        report = self.observe()
+        self.assertEqual("unknown", report["status"])
+        self.assertEqual(["disk.incomplete"], report["alerts"])
+        self.assertEqual(1, report["disk"]["distinct_reporters"])
+        self.assertEqual(2, report["disk"]["volumes"])
+
+    def test_unusable_or_virtual_reporters_cannot_complete_coverage(self):
+        disk = self.reports["disk"]
+        for host in (None, "", " ", 3, "::cpu", "workspace-for-other"):
+            with self.subTest(host=host):
+                disk["filesystems"][1]["host"] = host
+                self.write("disk")
+                report = self.observe()
+                self.assertEqual("unknown", report["status"])
+                self.assertEqual(["disk.invalid"], report["alerts"])
+                self.assertIsNone(report["disk"])
+
+    def test_contradictory_missing_map_or_duplicate_device(self):
+        disk = self.reports["disk"]
+        disk["missing"] = {self.secret: "unavailable"}
+        self.write("disk")
+        self.assertEqual(["disk.invalid"], self.observe()["alerts"])
+        disk["missing"] = {}
+        disk["filesystems"][0].update(device="8:16")
+        disk["filesystems"].append(dict(disk["filesystems"][0]))
+        disk["volumes"] += 1
+        self.write("disk")
+        self.assertEqual(["disk.invalid"], self.observe()["alerts"])
+
+    def test_stale_ledger_prevents_fresh_host_comparison(self):
+        self.reports["ledger"]["utc"] = (self.now - timedelta(hours=2)).isoformat()
+        self.reports["disk"]["filesystems"][1]["host"] = self.secret + "-new"
+        self.write("ledger")
+        self.write("disk")
+        report = self.observe()
+        self.assertEqual(["ledger.stale"], report["alerts"])
+        self.assertEqual("unknown", report["status"])
+
     def test_reject_broken_counts_and_nonfinite_values(self):
         self.reports["census"]["assays"]["irQTL"]["remaining"] = 41
         self.reports["eQTL"]["queued_models"] = True

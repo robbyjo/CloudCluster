@@ -74,13 +74,30 @@ def _census(data):
     return out
 
 
+def _physical(label):
+    """Use the scheduler's physical key internally, never in a published field."""
+    _require(isinstance(label, str))
+    host = label.partition("::")[0]
+    _require(host and host.isprintable() and not any(c.isspace() for c in host)
+             and not host.startswith("workspace-for-"))
+    # The inventory-based disk publisher names the coordinator by its VM name.
+    return "local" if host == "joehanes2" else host
+
+
 def _disk(data):
     out = {k: _count(data[k]) for k in ("expected", "observed", "volumes")}
     _require(0 < out["expected"] and out["observed"] <= out["expected"])
     counts = Counter()
     margins = []
+    reporters, devices = set(), set()
     _require(isinstance(data["filesystems"], list))
     for row in data["filesystems"]:
+        host = _physical(row["host"])
+        reporters.add(host)
+        if "device" in row:
+            device = row["device"]
+            _require(isinstance(device, str) and device and (host, device) not in devices)
+            devices.add((host, device))
         _require(row["status"] in ("ok", "watch", "warning", "critical"))
         counts[row["status"]] += 1
         free, floor = row["free_gib"], row["floor_gib"]
@@ -88,9 +105,15 @@ def _disk(data):
                      for v in (free, floor)))
         margins.append(free - floor)
     _require(out["volumes"] == len(margins) >= out["observed"])
+    if "missing" in data:
+        _require(isinstance(data["missing"], dict))
+        missing = {_physical(key) for key in data["missing"]}
+        _require(len(missing) == len(data["missing"]) == out["expected"] - out["observed"]
+                 and reporters.isdisjoint(missing))
+    out["distinct_reporters"] = len(reporters)
     out["counts"] = dict(counts)
     out["min_margin_gib"] = round(min(margins), 3) if margins else None
-    return out
+    return reporters, out
 
 
 def _ledger(data):
@@ -104,8 +127,8 @@ def _ledger(data):
         if key.startswith("workspace-for-"):
             workspace += total
         else:
-            physical.add(key.partition("::")[0])
-    _require(physical and "" not in physical)
+            physical.add(_physical(key))
+    _require(physical)
     return physical, {"physical_hosts": len(physical), "workspace_slots": workspace,
                       "reported_slots_before_caps": headroom}
 
@@ -144,20 +167,24 @@ def observe(root: Path = DEFAULT_ROOT) -> dict:
         if name not in parsed:
             alerts.append(f"{name}.{source['state']}")
 
-    capacity = {}
-    if "ledger" in parsed:
-        hosts, capacity = parsed["ledger"]
-        if "maintenance" in parsed:
-            held = hosts & parsed["maintenance"]
-            capacity["zero_capped_hosts"] = len(held)
-            if held:
-                alerts.append("maintenance.all_zero" if hosts == held else "maintenance.partial_zero")
-    disk = parsed.get("disk")
+    hosts, capacity = parsed.get("ledger", (set(), {}))
+    if hosts and "maintenance" in parsed:
+        held = hosts & parsed["maintenance"]
+        capacity["zero_capped_hosts"] = len(held)
+        if held:
+            alerts.append("maintenance.all_zero" if hosts == held else "maintenance.partial_zero")
+    reporters, disk = parsed.get("disk", (set(), None))
+    coverage_errors = []
     if disk:
         if disk["observed"] != disk["expected"]:
-            alerts.append("disk.incomplete")
+            coverage_errors.append("disk.incomplete")
+        elif len(reporters) != disk["observed"]:
+            coverage_errors.append("disk.reporter_count_mismatch")
+        elif hosts and reporters != hosts:
+            coverage_errors.append("disk.reporter_set_mismatch")
         if capacity and capacity["physical_hosts"] != disk["expected"]:
-            alerts.append("ledger.host_count_mismatch")
+            coverage_errors.append("ledger.host_count_mismatch")
+        alerts.extend(coverage_errors)
         if disk["counts"].get("ok", 0) != disk["volumes"] or (disk["min_margin_gib"] or 0) < 0:
             alerts.append("disk.pressure")
     census = parsed.get("census")
@@ -169,7 +196,7 @@ def observe(root: Path = DEFAULT_ROOT) -> dict:
                 alerts.append(f"{name}.review")
     queues = {name: parsed[name] for name in _ASSAYS if name in parsed}
     status = "attention" if alerts else "ok"
-    if len(parsed) != len(_PATHS) or "disk.incomplete" in alerts or "ledger.host_count_mismatch" in alerts:
+    if len(parsed) != len(_PATHS) or coverage_errors:
         status = "unknown"
     return {"status": status, "observed_utc": now.isoformat(), "sources": sources, "alerts": alerts,
             "capacity": capacity, "queues": queues, "disk": disk, "census": census}
