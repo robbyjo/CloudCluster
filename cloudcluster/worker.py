@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .queue import encode
 from .runner import _publish
-from .transfer import CHUNK
+from .transfer import CHUNK, validate
 
 
 def command(root, coordinator=None):
@@ -90,8 +90,21 @@ def alive(directory):
         return False
 
 
+def scope_prefix():
+    if sys.platform != "linux" or not shutil.which("systemd-run"):
+        raise ValueError("--systemd-scope requires Linux with a running user systemd manager")
+    prefix = ["systemd-run", "--user", "--quiet", "--scope", "--collect"]
+    try:
+        # No work is claimed if this account cannot launch independent scopes.
+        subprocess.run([*prefix, "--", "/usr/bin/true"], check=True, timeout=15)
+    except subprocess.SubprocessError as exc:
+        raise ValueError("Cannot create a user scope. Worker did not poll.") from exc
+    return prefix
+
+
 class Worker:
-    def __init__(self, spool, node, cmd):
+    def __init__(self, spool, node, cmd, *, systemd_scope=False):
+        self.scope = scope_prefix() if systemd_scope else []
         self.spool = Path(spool).resolve()
         self.spool.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.lock = (self.spool / "worker.lock").open("a+b")
@@ -114,7 +127,6 @@ class Worker:
             self.lock.close()
             raise
         self.children = []
-        self.defer = {}
 
     def close(self):
         self.channel.close()
@@ -129,9 +141,12 @@ class Worker:
             raise ValueError("Worker request does not match the assignment")
         if not self.channel.call("begin", token=item["token"]):
             return
+        cmd = [sys.executable, "-B", "-m", "cloudcluster.runner", str(directory)]
+        if self.scope:
+            cmd = [*self.scope, f"--unit=ccq-{item['token']}.scope", "--", *cmd]
         with (directory / "runner.log").open("ab") as log:
             child = subprocess.Popen(
-                [sys.executable, "-B", "-m", "cloudcluster.runner", str(directory)],
+                cmd,
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
             )
         self.children.append(child)
@@ -139,35 +154,46 @@ class Worker:
     def step(self):
         self.children = [p for p in self.children if p.poll() is None]
         free = shutil.disk_usage(self.spool).free // 1048576
-        response = self.channel.call("poll", free_mb=free)
-        for item in response["jobs"]:
+        jobs = self.channel.call("poll", free_mb=free)["jobs"]
+        errors = []
+        # Signal every live cancellation before a slow return can block the channel.
+        for item in jobs:
             token = item["token"]
             if not re.fullmatch("[a-f0-9]{48}", token):
                 raise ValueError("Invalid assignment token")
+            if item["status"] == "CANCELLING":
+                directory = self.spool / token
+                try:
+                    marker = directory / "cancel"
+                    if directory.is_dir() and not marker.exists() and not (directory / "receipt.json").exists():
+                        marker.touch()
+                except OSError as exc:
+                    errors.append(f"job {item['id']} cancellation: {exc}")
+
+        for item in jobs:
+            token = item["token"]
             directory = self.spool / token
             receipt = directory / "receipt.json"
-            if self.defer.get(token, 0) > time.monotonic():
-                continue
-            self.defer.pop(token, None)
             try:
                 if receipt.exists():
                     result = json.loads(receipt.read_bytes())
-                    if result["token"] != token or result["id"] != item["id"]:
-                        raise ValueError("Mismatched local receipt")
+                    if (not isinstance(result, dict) or not isinstance(result.get("files"), dict)
+                            or any(result.get(k) != item[k] for k in ("token", "id", "attempt"))):
+                        raise ValueError("Malformed or mismatched local receipt")
+                    spec = json.loads((directory / "request.json").read_bytes())
+                    validate(result, dict(job=item["id"], number=item["attempt"], token=token), spec)
                     self.channel.call("return", directory, receipt=result)
-                elif item["status"] == "CANCELLING":
-                    if directory.exists():
-                        (directory / "cancel").touch()
                 elif "request" in item:
                     self.start(directory, item)
-                elif item["status"] == "RUNNING" and time.time() - item["updated"] > 30:
+                elif item["status"] in ("RUNNING", "CANCELLING") and time.time() - item["updated"] > 30:
                     if not alive(directory) and not receipt.exists():
                         self.channel.call("unknown", token=token)
-            except (ValueError, OSError, EOFError):
-                # A bad receipt must not indefinitely starve other returns.
-                self.defer[token] = time.monotonic() + 30
-                raise
-        return len(response["jobs"])
+            except (ValueError, OSError, EOFError, KeyError, TypeError, OverflowError, RecursionError) as exc:
+                errors.append(f"job {item['id']}: {exc}")
+        if errors:
+            # Report partial failures to one-shot callers after handling healthy jobs.
+            raise ValueError(" | ".join(errors))
+        return len(jobs)
 
     def run(self, interval, once=False, until_idle=False):
         if not 0.1 <= interval <= 120:
@@ -180,7 +206,7 @@ class Worker:
             except (OSError, EOFError, ValueError) as exc:
                 if once or until_idle:
                     raise
-                print(f"Worker will reconnect: {exc}", file=sys.stderr, flush=True)
+                print(f"Worker will retry: {exc}", file=sys.stderr, flush=True)
                 time.sleep(max(5, interval))
                 continue
             time.sleep(interval)

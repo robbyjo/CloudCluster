@@ -12,6 +12,10 @@ Use `ccq explain ID` for placement constraints and `ccq events --limit 100` for 
 
 ## Restart and delivery
 
+When using the example worker service, keep `--systemd-scope` enabled. Each attempt runs in a [separate user scope](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html) so restarting the polling service leaves started runners independent. The worker checks scope creation before polling. A user manager that exits on logout can end every user scope. Check session persistence on the selected worker and drain before any planned stop. A worker VM reboot can interrupt local jobs even when the coordinator is healthy.
+
+To test this configuration on an available Linux host, run `CCQ_TEST_SYSTEMD=1 python3 -B -m unittest discover -s tests -p test_worker_restart.py -v`. It creates temporary scopes and terminates only its own disposable polling processes. It checks the live runner's control group, starts a new poller and verifies a single result.
+
 | Milestone | Durable record | Recovery |
 | --- | --- | --- |
 | Submit | Project-scoped optional key and SHA-256 of canonical script and settings | Repeat the same key and request to recover task IDs. Changed contents with that key fail. |
@@ -29,7 +33,7 @@ A receipt confirms process outcome and file integrity. Scientific acceptance bel
 
 - `ccq drain --reason maintenance` closes cluster admission. `ccq drain --node NAME --reason repair` closes one node. Grants already committed may run. Returns and cancellation continue. Drains persist across restarts and `init`. Check `status`, `queue --active`, the original services and any outside workloads independently before maintenance.
 - `ccq cancel ID` withdraws a pending or assigned task. For a started job, CANCELLING retains the reservation until the worker receives the request and returns evidence. A concurrent completion can already have produced files. Cancellation cannot undo writes. Do not terminate a live worker service as a shortcut.
-- UNKNOWN or a stale node needs reconciliation. Restore the worker with its existing spool first. Inspect `show ID`, the matching token directory, receipt, start marker, boot identity, process status, output writes and checkpoints. A valid later receipt can still be accepted. Only after independently confirming there is no live execution or recoverable return, use `ccq lost ID --token TOKEN --confirm-stopped --reason 'documented evidence'`. This closes the attempt, rejects late returns and blocks afterok dependents. Any new run needs a new submission decision and key.
+- UNKNOWN, a stale node or a CANCEL_RECONCILE event needs reconciliation. Restore the worker with its existing spool first. Inspect `show ID`, the matching token directory, receipt, start marker, boot identity, process status, output writes and checkpoints. A valid later receipt can still be accepted. Only after independently confirming there is no live execution or recoverable return, use `ccq lost ID --token TOKEN --confirm-stopped --reason 'documented evidence'`. This closes the attempt, rejects late returns and blocks afterok dependents. Any new run needs a new submission decision and key.
 - After three consecutive FAILED or TIMEOUT returns on one node, project and partition, that combination pauses. `status` shows the affected scope. Inspect the logs and correct the cause before `ccq reset-failures NODE PROJECT PARTITION`. An explicit global or node hold remains independent.
 - Before upgrading, drain and inspect live jobs. Preserve the coordinator state directory and all worker spools. For a cold backup stop writers after reconciliation and copy the whole state including WAL and results. Recover one authoritative coordinator. Never start a second scheduler from a backup against live workers.
 

@@ -31,9 +31,9 @@ def connection(profile):
 def remote(profile, argv):
     plink = connection(profile)
     stdin = b""
-    if argv == ["install"]:
+    if argv in (["install"], ["install", "--test-first"]):
         installer = (ROOT / "tools/install.py").read_text(encoding="utf-8")
-        cmd = "/usr/bin/python3 -I -B -c " + shlex.quote(installer)
+        cmd = shlex.join(["/usr/bin/python3", "-I", "-B", "-c", installer, *argv[1:]])
         stdin = json.dumps(bundle(), sort_keys=True).encode()
     else:
         if argv and argv[0] == "submit" and "--help" not in argv:

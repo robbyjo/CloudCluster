@@ -332,9 +332,17 @@ class Queue:
     def unknown(self, node, identity, token):
         with self.transaction():
             self.one("SELECT name FROM nodes WHERE name=? AND identity=?", node, identity)
-            row = self.sql("SELECT id FROM jobs WHERE token=? AND node=? AND status='RUNNING'",
-                           (token, node)).fetchone()
-            if row:
+            row = self.sql("""SELECT id,status,detail FROM jobs WHERE token=? AND node=?
+                           AND status IN ('RUNNING','CANCELLING')""", (token, node)).fetchone()
+            if not row:
+                return
+            if row["status"] == "CANCELLING":
+                # A late receipt must still honor cancellation. Retain the reservation.
+                detail = "No live runner or receipt during cancellation. Reconcile before releasing."
+                if row["detail"] != detail:
+                    self.sql("UPDATE jobs SET updated=?,detail=? WHERE id=?", (time.time(), detail, row["id"]))
+                    self.event("CANCEL_RECONCILE", f"{node} {detail}", row["id"])
+            else:
                 self.sql("""UPDATE jobs SET status='UNKNOWN',updated=?,detail='No live runner or receipt'
                          WHERE id=?""", (time.time(), row["id"]))
                 self.event("UNKNOWN", node, row["id"])

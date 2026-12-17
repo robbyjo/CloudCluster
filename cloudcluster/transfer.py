@@ -5,9 +5,7 @@ import math
 import os
 import re
 import shutil
-import tempfile
-from contextlib import contextmanager
-from pathlib import Path
+from contextlib import contextmanager, nullcontext
 
 from .queue import encode
 
@@ -64,22 +62,30 @@ def verify(directory, receipt):
 
 
 def receive_files(stream, directory, receipt):
+    """Consume exactly one frame, hashing even when the files are already published."""
     for name, meta in sorted(receipt["files"].items()):
-        path = directory / name
-        path.parent.mkdir(parents=True, exist_ok=True)
+        target = nullcontext()
+        if directory is not None:
+            path = directory / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            target = path.open("xb")
         remaining, h = meta["size"], hashlib.sha256()
-        with path.open("xb") as out:
+        with target as out:
             while remaining:
                 data = stream.read(min(CHUNK, remaining))
                 if not data:
                     raise EOFError("Interrupted file transfer")
                 h.update(data)
-                out.write(data)
+                if out is not None:
+                    out.write(data)
                 remaining -= len(data)
-            out.flush()
-            os.fsync(out.fileno())
+            if out is not None:
+                out.flush()
+                os.fsync(out.fileno())
         if h.hexdigest() != meta["sha256"]:
             raise ValueError("Checksum mismatch in transit")
+    if directory is None:
+        return
     with (directory / "receipt.json").open("xb") as f:
         f.write(encode(receipt).encode())
         f.flush()
@@ -88,64 +94,83 @@ def receive_files(stream, directory, receipt):
 
 
 @contextmanager
-def incoming(parent, token):
-    """A killed receiver leaves an uncommitted partial copy. Reclaim it on replay."""
+def job_lock(parent):
+    """Serialize receivers for this job, including replay verification and commit."""
     if os.name != "posix":
-        with tempfile.TemporaryDirectory(prefix=".incoming-", dir=parent) as stage:
-            yield Path(stage)
+        import msvcrt
+        with (parent / ".transfer.lock").open("a+b") as lock:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            yield
         return
     import fcntl
     fd = os.open(parent, os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        # Only this receiver can own this job's private transfer directory.
-        stage = parent / (".incoming-" + token)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def incoming(dest, assignment):
+    """Reclaim partial copies after a receiver crash. Never restage published data."""
+    with job_lock(dest.parent):
+        stage = dest.parent / (".incoming-" + assignment["token"])
         if stage.exists():
             shutil.rmtree(stage)
+        if dest.exists() or assignment["receipt"] is not None:
+            yield None
+            return
         stage.mkdir(mode=0o700)
         try:
             yield stage
         finally:
             if stage.exists():
                 shutil.rmtree(stage)
-    finally:
-        os.close(fd)
+
+
+def lookup(queue, node, identity, token):
+    return queue.one("""SELECT a.*,b.spec FROM attempts a JOIN jobs j ON a.job=j.id
+                     JOIN batches b ON j.batch=b.id JOIN nodes n ON n.name=a.node
+                     WHERE a.token=? AND a.node=? AND n.identity=?""", token, node, identity)
 
 
 def accept(queue, node, identity, receipt, stream):
-    queue.one("SELECT name FROM nodes WHERE name=? AND identity=?", node, identity)
-    assignment = queue.one("""SELECT a.*,b.spec FROM attempts a JOIN jobs j ON a.job=j.id
-                            JOIN batches b ON j.batch=b.id WHERE a.token=? AND a.node=?""",
-                           receipt["token"], node)
+    assignment = lookup(queue, node, identity, receipt["token"])
     spec = json.loads(assignment["spec"])
     validate(receipt, assignment, spec)
     dest = destination(queue, assignment["job"], assignment["number"])
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with incoming(dest.parent, assignment["token"]) as stage:
-        # Do not hold the scheduler write lock during a network transfer.
+    if not dest.parent.is_dir():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    with incoming(dest, assignment) as stage:
+        # Neither network reads nor hashing local files should block other writers.
         receive_files(stream, stage, receipt)
+        if stage is None:
+            verify(dest, receipt)
         with queue.transaction():
-            attempt = queue.one("SELECT * FROM attempts WHERE token=?", receipt["token"])
-            if attempt["receipt"]:
-                if attempt["receipt"] != encode(receipt):
+            attempt = lookup(queue, node, identity, receipt["token"])
+            if any(attempt[k] != assignment[k] for k in ("job", "number", "spec")):
+                raise ValueError("Assignment changed during transfer")
+            if attempt["receipt"] is not None:
+                if stage is not None or attempt["receipt"] != encode(receipt):
                     raise ValueError("Conflicting receipt")
-                verify(dest, receipt)
                 return {"accepted": True, "duplicate": True}
-            job = queue.one("SELECT * FROM jobs WHERE token=? AND node=?", receipt["token"], node)
-            if job["status"] not in ("RUNNING", "CANCELLING", "UNKNOWN") or not attempt["launched"]:
+            job = queue.one("""SELECT * FROM jobs WHERE id=? AND attempt=? AND token=? AND node=?""",
+                            attempt["job"], attempt["number"], attempt["token"], node)
+            if (job["status"] not in ("RUNNING", "CANCELLING", "UNKNOWN")
+                    or not attempt["launched"] or attempt["finished"] is not None):
                 raise ValueError("Stale attempt or missing launch grant")
-            if dest.exists():
-                # Recovery after rename but before the SQLite commit.
-                verify(dest, receipt)
-            else:
+            if stage is not None:
                 stage.rename(dest)
-                if os.name == "posix":
-                    for path in (dest.parent, dest.parent.parent, queue.root):
-                        fd = os.open(path, os.O_DIRECTORY)
-                        try:
-                            os.fsync(fd)
-                        finally:
-                            os.close(fd)
+            # A previous receiver may have died immediately after rename.
+            if os.name == "posix":
+                for path in (dest.parent, dest.parent.parent, queue.root):
+                    fd = os.open(path, os.O_DIRECTORY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
             queue.finish(job, spec, receipt)
         return {"accepted": True, "duplicate": False}
 

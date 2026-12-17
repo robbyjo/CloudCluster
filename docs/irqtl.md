@@ -58,3 +58,20 @@ The adapter targets the December 2026 conditional trans deployment. It is
 independent of CloudCluster admission controls. Keep the existing dispatchers
 in charge of their queues. Do not point a second worker at their active runs,
 reuse working directories or resubmit an analysis because a monitor is stale.
+
+## Coordinating an upgrade
+
+Wait for the maintenance owner to confirm reboot and scheduler recovery and provide
+a validation window. Verify the CloudCluster hold and reconcile any outstanding
+work before updating. The pinned Windows client can then run
+`py -3 -B tools/remote.py install --test-first` from a clean reviewed checkout.
+This runs the candidate's tests in disposable queues, including a Linux user
+systemd scope test. A failed test leaves the previous CLI link in place. It
+does not change queue holds, start the worker service or enroll hosts.
+
+Compare `py -3 -B tools/remote.py irqtl` with a contemporaneous dispatcher and
+disk report. Check active models and separate recovery jobs independently.
+Use `py -3 -B -m tools.check_transport` for an isolated Pageant transport
+test. Before enrolling a dedicated worker, confirm exclusive ownership of its
+capacity and test its own SSH route, scratch reserve and restart behavior with
+synthetic work. Retain the original result validators and publication checks.

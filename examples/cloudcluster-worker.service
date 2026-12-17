@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 UMask=0077
 # Edit the node name and SSH alias to match a dedicated, enrolled node.
-ExecStart=%h/.local/bin/ccq worker example-worker --coordinator coordinator
+ExecStart=%h/.local/bin/ccq worker example-worker --coordinator coordinator --systemd-scope
 Restart=on-failure
 RestartSec=15
 # Drain and wait for zero outstanding tasks before stopping this unit.

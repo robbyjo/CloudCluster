@@ -75,6 +75,8 @@ def arguments(argv):
     q.add_argument("node", type=spec._label)
     q.add_argument("--coordinator", help="user@host or configured SSH alias")
     q.add_argument("--spool", type=Path)
+    q.add_argument("--systemd-scope", action="store_true",
+                   help="Isolate each attempt in its own user systemd scope on Linux")
     q.add_argument("--interval", type=float, default=10)
     mode = q.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true")
@@ -230,7 +232,7 @@ def run(a):
     if a.command == "worker":
         spool = a.spool or a.state / "workers" / a.node
         cmd = worker.command(a.state, a.coordinator)
-        with closing(worker.Worker(spool, a.node, cmd)) as w:
+        with closing(worker.Worker(spool, a.node, cmd, systemd_scope=a.systemd_scope)) as w:
             w.run(a.interval, a.once, a.until_idle)
         return
     with closing(Queue(a.state, create=a.command == "init")) as q:

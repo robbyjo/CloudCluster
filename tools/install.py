@@ -9,7 +9,18 @@ import sys
 import tempfile
 
 
-def install(source, home):
+def qualify(release):
+    """Run the candidate's tests in isolation before changing the active link."""
+    if not (release / "tests/test_worker_restart.py").is_file():
+        raise ValueError("Missing worker restart tests")
+    with tempfile.TemporaryDirectory(prefix="ccq-qualification-") as tmp:
+        env = dict(os.environ, CCQ_STATE=tmp, CCQ_TEST_SYSTEMD="1",
+                   PYTHONPATH=str(release), PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
+        subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-v"],
+                       env=env, cwd=release, check=True)
+
+
+def install(source, home, *, test_first=False):
     os.umask(0o077)
     if sys.platform != "linux" or sys.version_info < (3, 11):
         raise SystemExit("Linux with Python 3.11 or newer is required")
@@ -46,6 +57,8 @@ def install(source, home):
     if (release / "MANIFEST.json").read_text() != checksums:
         raise ValueError("Inconsistent installed manifest")
     version = subprocess.check_output([release / "ccq", "--version"], text=True).strip()
+    if test_first:
+        qualify(release)
     link = entry.with_name(".ccq-" + str(os.getpid()))
     link.symlink_to(release / "ccq")
     try:
@@ -56,4 +69,4 @@ def install(source, home):
 
 
 if __name__ == "__main__":
-    install(json.load(sys.stdin), Path.home())
+    install(json.load(sys.stdin), Path.home(), test_first=sys.argv[1:] == ["--test-first"])
