@@ -1,0 +1,372 @@
+"""Transactional state on the coordinator. Only this host opens the SQLite file."""
+import hashlib
+import json
+import re
+import secrets
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+ACTIVE = ("ASSIGNED", "RUNNING", "CANCELLING", "UNKNOWN")
+FINAL = ("SUCCEEDED", "FAILED", "TIMEOUT", "CANCELLED", "BLOCKED", "LOST")
+STALE_SECONDS = 180
+FAILURE_LIMIT = 3
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS control (id INTEGER PRIMARY KEY, hold TEXT NOT NULL);
+INSERT OR IGNORE INTO control VALUES (1, 'New cluster. Check capacity before resume.');
+CREATE TABLE IF NOT EXISTS nodes (
+    name TEXT PRIMARY KEY, config TEXT NOT NULL, hold TEXT NOT NULL,
+    identity TEXT, seen REAL, free_mb INTEGER
+);
+CREATE TABLE IF NOT EXISTS batches (
+    id INTEGER PRIMARY KEY, project TEXT, name TEXT, spec TEXT, digest TEXT,
+    submission_key TEXT, created REAL, UNIQUE(project, submission_key)
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY, batch INTEGER REFERENCES batches, idx INTEGER,
+    status TEXT, priority INTEGER, attempt INTEGER DEFAULT 0, node TEXT, token TEXT,
+    gpu_ids TEXT, updated REAL, detail TEXT DEFAULT '', UNIQUE(batch, idx)
+);
+CREATE INDEX IF NOT EXISTS by_state ON jobs(status,priority DESC,id);
+CREATE INDEX IF NOT EXISTS by_node ON jobs(node,status);
+CREATE TABLE IF NOT EXISTS attempts (
+    token TEXT PRIMARY KEY, job INTEGER REFERENCES jobs, number INTEGER, node TEXT,
+    assigned REAL, launched REAL, finished REAL, receipt TEXT, outcome TEXT,
+    gpu_ids TEXT, UNIQUE(job, number)
+);
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY, at REAL, job INTEGER, action TEXT, detail TEXT
+);
+CREATE TABLE IF NOT EXISTS failures (
+    node TEXT, project TEXT, partition TEXT, streak INTEGER,
+    PRIMARY KEY(node,project,partition)
+);
+"""
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def digest(value):
+    return hashlib.sha256(encode(value).encode()).hexdigest()
+
+
+class Queue:
+    def __init__(self, root, *, create=False):
+        self.root = Path(root).expanduser().resolve()
+        path = self.root / "queue.db"
+        if create:
+            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        elif not path.is_file():
+            raise ValueError("No queue here. Run ccq init first.")
+        self.db = sqlite3.connect(path, isolation_level=None, timeout=20)
+        self.db.row_factory = sqlite3.Row
+        self.sql = self.db.execute
+        self.sql("PRAGMA foreign_keys=ON")
+        self.sql("PRAGMA synchronous=FULL")
+        if create:
+            self.sql("PRAGMA journal_mode=WAL")
+            self.db.executescript(SCHEMA)
+
+    def close(self):
+        self.db.close()
+
+    @contextmanager
+    def transaction(self):
+        self.sql("BEGIN IMMEDIATE")
+        try:
+            yield
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def one(self, query, *args):
+        row = self.sql(query, args).fetchone()
+        if not row:
+            raise ValueError("Unknown job, node or attempt")
+        return row
+
+    def event(self, action, detail="", job=None):
+        self.sql("INSERT INTO events(at,job,action,detail) VALUES(?,?,?,?)",
+                 (time.time(), job, action, detail))
+
+    def hold(self):
+        return self.one("SELECT hold FROM control")[0]
+
+    def register(self, name, config):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name):
+            raise ValueError("Invalid node name")
+        for k in ("slots", "cpus", "memory_mb", "scratch_mb", "reserve_mb"):
+            minimum = 0 if k in ("scratch_mb", "reserve_mb") else 1
+            if type(config[k]) is not int or config[k] < minimum:
+                raise ValueError(f"Invalid capacity for {k}")
+        ids = config["gpu_ids"]
+        if len(ids) != len(set(ids)) or any(not re.fullmatch(r"[A-Za-z0-9_-]+", x) for x in ids):
+            raise ValueError("Supply distinct GPU IDs")
+        with self.transaction():
+            old = self.sql("SELECT * FROM nodes WHERE name=?", (name,)).fetchone()
+            if old and old["config"] == encode(config):
+                return
+            if old and (not old["hold"] or self.active(name)):
+                raise ValueError("Drain node and reconcile all active jobs before reconfiguring")
+            self.sql("""INSERT INTO nodes(name,config,hold) VALUES(?,?,'New node')
+                     ON CONFLICT(name) DO UPDATE SET config=excluded.config""", (name, encode(config)))
+            self.event("REGISTER", name + " " + encode(config))
+
+    def set_hold(self, reason, node=None):
+        with self.transaction():
+            if node:
+                self.one("SELECT name FROM nodes WHERE name=?", node)
+                self.sql("UPDATE nodes SET hold=? WHERE name=?", (reason, node))
+            else:
+                self.sql("UPDATE control SET hold=?", (reason,))
+            self.event("DRAIN" if reason else "RESUME", (node or "*") + " " + reason)
+
+    def reset_failures(self, node, project, partition):
+        with self.transaction():
+            if not self.sql("DELETE FROM failures WHERE node=? AND project=? AND partition=?",
+                            (node, project, partition)).rowcount:
+                raise ValueError("No failure record for this node, project and partition")
+            self.event("RESET_FAILURES", f"{node} {project} {partition}")
+
+    def submit(self, spec):
+        key = spec["key"] or None
+        fingerprint = digest(spec)
+        with self.transaction():
+            if key:
+                row = self.sql("SELECT id,digest FROM batches WHERE project=? AND submission_key=?",
+                               (spec["project"], key)).fetchone()
+                if row:
+                    if row["digest"] != fingerprint:
+                        raise ValueError("Submission key already used with a different specification")
+                    return self.submission(row["id"], True)
+            for parent in spec["after"]:
+                self.one("SELECT id FROM batches WHERE id=?", parent)
+            now = time.time()
+            batch = self.one("SELECT coalesce(max(id),0)+1 FROM jobs")[0]
+            self.sql("INSERT INTO batches VALUES(?,?,?,?,?,?,?)",
+                     (batch, spec["project"], spec["name"], encode(spec), fingerprint, key, now))
+            self.db.executemany("""INSERT INTO jobs(id,batch,idx,status,priority,updated)
+                                VALUES(?,?,?,'PENDING',?,?)""",
+                                ((batch+i, batch, index, spec["priority"], now)
+                                 for i, index in enumerate(spec["indices"])))
+            self.event("SUBMIT", fingerprint, batch)
+            if self.dependency(spec) == "BLOCKED":
+                self.block_dependents()
+            return self.submission(batch, False)
+
+    def submission(self, batch, duplicate):
+        ids = [r[0] for r in self.sql("SELECT id FROM jobs WHERE batch=? ORDER BY id", (batch,))]
+        return dict(batch=batch, jobs=ids, duplicate=duplicate)
+
+    def dependency(self, spec):
+        waiting = False
+        for parent in spec["after"]:
+            states = {r[0] for r in self.sql("SELECT DISTINCT status FROM jobs WHERE batch=?", (parent,))}
+            if states.intersection(FINAL) - {"SUCCEEDED"}:
+                return "BLOCKED"
+            waiting |= states != {"SUCCEEDED"}
+        return "WAIT" if waiting else "READY"
+
+    def block_dependents(self):
+        # Dependencies only point to earlier batches. Visit in creation order.
+        for row in list(self.sql("""SELECT id,spec FROM batches WHERE id IN
+                             (SELECT batch FROM jobs WHERE status='PENDING') ORDER BY id""")):
+            if self.dependency(json.loads(row["spec"])) == "BLOCKED":
+                self.sql("""UPDATE jobs SET status='BLOCKED', detail='afterok dependency failed',
+                         updated=? WHERE batch=? AND status='PENDING'""", (time.time(), row["id"]))
+                self.event("BLOCKED", "afterok dependency failed", row["id"])
+
+    def active(self, node):
+        return list(self.sql("""SELECT j.*,b.spec FROM jobs j JOIN batches b ON b.id=j.batch
+                     WHERE node=? AND status IN ('ASSIGNED','RUNNING','CANCELLING','UNKNOWN')""", (node,)))
+
+    def cancel(self, job, batch=False):
+        with self.transaction():
+            column = "batch" if batch else "id"
+            rows = list(self.sql(f"SELECT * FROM jobs WHERE {column}=?", (job,)))
+            if not rows:
+                raise ValueError("Unknown ID")
+            for row in rows:
+                if row["status"] in FINAL:
+                    continue
+                status = "CANCELLED" if row["status"] in ("PENDING", "ASSIGNED") else "CANCELLING"
+                self.sql("UPDATE jobs SET status=?,updated=? WHERE id=?", (status, time.time(), row["id"]))
+                if row["status"] == "ASSIGNED":
+                    self.sql("UPDATE attempts SET finished=?,outcome=? WHERE token=?",
+                             (time.time(), status, row["token"]))
+                self.event(status, job=row["id"])
+            self.block_dependents()
+
+    def resolve_lost(self, job, token, reason):
+        with self.transaction():
+            row = self.one("SELECT * FROM jobs WHERE id=? AND token=?", job, token)
+            if row["status"] not in ACTIVE or not reason.strip():
+                raise ValueError("Requires an outstanding attempt and a reconciliation reason")
+            self.sql("UPDATE jobs SET status='LOST',detail=?,updated=? WHERE id=?", (reason, time.time(), job))
+            self.sql("UPDATE attempts SET outcome='LOST',finished=? WHERE token=?", (time.time(), token))
+            self.event("LOST", reason, job)
+            self.block_dependents()
+
+    def paused(self, node, spec):
+        row = self.sql("SELECT streak FROM failures WHERE node=? AND project=? AND partition=?",
+                       (node, spec["project"], spec["partition"])).fetchone()
+        return bool(row and row[0] >= FAILURE_LIMIT)
+
+    def remaining(self, node, cfg, free):
+        running = self.active(node)
+        remaining = {key: cfg[key] for key in ("cpus", "memory_mb", "scratch_mb")}
+        remaining["scratch_mb"] = min(remaining["scratch_mb"], free - cfg["reserve_mb"])
+        devices = list(cfg["gpu_ids"])
+        for job in running:
+            spec = json.loads(job["spec"])
+            for k in remaining:
+                remaining[k] -= spec[k]
+            for gpu in json.loads(job["gpu_ids"]):
+                devices.remove(gpu)
+        return remaining, devices, cfg["slots"] - len(running)
+
+    def constraints(self, batch, spec, node, cfg, remaining, devices, slots):
+        """Use the identical placement checks for scheduling and operator explanations."""
+        reasons = []
+        if spec["partition"] not in cfg["partitions"]:
+            reasons.append("partition")
+        if cfg["projects"] and spec["project"] not in cfg["projects"]:
+            reasons.append("project")
+        if spec["gpu_type"] and spec["gpu_type"] != cfg["gpu_type"]:
+            reasons.append("GPU type")
+        if len(devices) < spec["gpus"]:
+            reasons.append("GPU count")
+        if slots <= 0:
+            reasons.append("no task slots")
+        reasons.extend(key for key in remaining if remaining[key] < spec[key])
+        if self.paused(node, spec):
+            reasons.append("consecutive failure hold")
+        if self.dependency(spec) != "READY":
+            reasons.append("afterok dependency")
+        limit = slots
+        if spec["max_parallel"]:
+            busy = self.one("""SELECT count(*) FROM jobs WHERE batch=? AND
+                            status IN ('ASSIGNED','RUNNING','CANCELLING','UNKNOWN')""", batch)[0]
+            if busy >= spec["max_parallel"]:
+                reasons.append("array concurrency limit")
+            limit = min(slots, max(0, spec["max_parallel"] - busy))
+        return reasons, limit
+
+    def allocate(self, node, cfg, free):
+        remaining, devices, slots = self.remaining(node, cfg, free)
+        if slots <= 0:
+            return
+        # Backfill small jobs in priority/FIFO order, checking each batch only once.
+        candidates = list(self.sql("""SELECT batch,priority,min(id) first_job FROM jobs
+                                  WHERE status='PENDING' GROUP BY batch
+                                  ORDER BY priority DESC, first_job"""))
+        for row in candidates:
+            batch = row["batch"]
+            spec = json.loads(self.one("SELECT spec FROM batches WHERE id=?", batch)[0])
+            reasons, limit = self.constraints(batch, spec, node, cfg, remaining, devices, slots)
+            if reasons:
+                continue
+            jobs = list(self.sql("""SELECT id,attempt FROM jobs WHERE batch=? AND status='PENDING'
+                                  ORDER BY id LIMIT ?""", (batch, limit)))
+            for job in jobs:
+                if len(devices) < spec["gpus"] or any(remaining[k] < spec[k] for k in remaining):
+                    break
+                for k in remaining:
+                    remaining[k] -= spec[k]
+                gpu_ids = encode(devices[:spec["gpus"]])
+                del devices[:spec["gpus"]]
+                token, now, attempt = secrets.token_hex(24), time.time(), job["attempt"] + 1
+                self.sql("""UPDATE jobs SET status='ASSIGNED',node=?,attempt=?,token=?,gpu_ids=?,
+                         updated=?,detail='' WHERE id=?""", (node, attempt, token, gpu_ids, now, job["id"]))
+                self.sql("""INSERT INTO attempts(token,job,number,node,assigned,gpu_ids)
+                         VALUES(?,?,?,?,?,?)""", (token, job["id"], attempt, node, now, gpu_ids))
+                self.event("ASSIGNED", node, job["id"])
+                slots -= 1
+                if not slots:
+                    return
+
+    def poll(self, node, identity, free_mb):
+        if type(free_mb) is not int or free_mb < 0 or not re.fullmatch("[a-f0-9]{32}", identity):
+            raise ValueError("Bad heartbeat")
+        with self.transaction():
+            row = self.one("SELECT * FROM nodes WHERE name=?", node)
+            if row["identity"] and row["identity"] != identity:
+                raise ValueError("Worker identity mismatch. Recover its original spool.")
+            self.sql("UPDATE nodes SET identity=?,seen=?,free_mb=? WHERE name=?",
+                     (identity, time.time(), free_mb, node))
+            hold = self.hold() or row["hold"]
+            if not hold:
+                self.allocate(node, json.loads(row["config"]), free_mb)
+            jobs = []
+            for job in self.active(node):
+                item = {k: job[k] for k in ("token", "status", "id", "attempt", "updated")}
+                if job["status"] == "ASSIGNED" and not hold:
+                    spec = json.loads(job["spec"])
+                    if not self.paused(node, spec):
+                        item["request"] = request(job, spec)
+                jobs.append(item)
+            return dict(hold=hold, jobs=jobs)
+
+    def begin(self, node, identity, token):
+        """One launch grant per token. A lost acknowledgement requires reconciliation."""
+        with self.transaction():
+            machine = self.one("SELECT * FROM nodes WHERE name=? AND identity=?", node, identity)
+            row = self.sql("""SELECT j.id,b.spec FROM jobs j JOIN batches b ON j.batch=b.id
+                           WHERE token=? AND node=? AND status='ASSIGNED'""", (token, node)).fetchone()
+            if not row or machine["hold"] or self.hold() or self.paused(node, json.loads(row["spec"])):
+                return False
+            now = time.time()
+            # Recheck undelivered assignments after a drain or a disconnected poll.
+            capacity, _, _ = self.remaining(node, json.loads(machine["config"]), machine["free_mb"])
+            if not -5 <= now - machine["seen"] <= STALE_SECONDS or capacity["scratch_mb"] < 0:
+                return False
+            self.sql("UPDATE jobs SET status='RUNNING',updated=? WHERE id=?", (now, row["id"]))
+            self.sql("UPDATE attempts SET launched=? WHERE token=?", (now, token))
+            self.event("RUNNING", node, row["id"])
+            return True
+
+    def unknown(self, node, identity, token):
+        with self.transaction():
+            self.one("SELECT name FROM nodes WHERE name=? AND identity=?", node, identity)
+            row = self.sql("SELECT id FROM jobs WHERE token=? AND node=? AND status='RUNNING'",
+                           (token, node)).fetchone()
+            if row:
+                self.sql("""UPDATE jobs SET status='UNKNOWN',updated=?,detail='No live runner or receipt'
+                         WHERE id=?""", (time.time(), row["id"]))
+                self.event("UNKNOWN", node, row["id"])
+
+    def finish(self, job, spec, receipt):
+        """Called inside the transaction that publishes verified result files."""
+        now = time.time()
+        outcome = "CANCELLED" if job["status"] == "CANCELLING" else receipt["status"]
+        self.sql("UPDATE attempts SET outcome=?,receipt=?,finished=? WHERE token=?",
+                 (outcome, encode(receipt), now, job["token"]))
+        if outcome in ("FAILED", "TIMEOUT", "SUCCEEDED"):
+            self.sql("""INSERT INTO failures VALUES(?,?,?,?) ON CONFLICT(node,project,partition)
+                     DO UPDATE SET streak=CASE WHEN streak>=? THEN streak
+                     WHEN excluded.streak=0 THEN 0 ELSE streak+1 END""",
+                     (job["node"], spec["project"], spec["partition"], int(outcome != "SUCCEEDED"),
+                      FAILURE_LIMIT))
+        self.event(outcome, f"attempt {job['attempt']} exit {receipt['exit_code']}", job["id"])
+        if outcome in ("FAILED", "TIMEOUT") and job["attempt"] <= spec["retries"]:
+            self.sql("""UPDATE jobs SET status='PENDING',node=NULL,token=NULL,gpu_ids=NULL,
+                     updated=?,detail='Retry after process failure' WHERE id=?""", (now, job["id"]))
+            self.event("RETRY", job=job["id"])
+        else:
+            self.sql("UPDATE jobs SET status=?,updated=?,detail='' WHERE id=?", (outcome, now, job["id"]))
+            if outcome != "SUCCEEDED":
+                self.block_dependents()
+
+
+def request(job, spec):
+    fields = ("project", "name", "script", "cpus", "memory_mb", "scratch_mb",
+              "timeout", "env", "outputs", "partition")
+    indices = spec["indices"]
+    return dict({k: spec[k] for k in fields}, id=job["id"], index=job["idx"],
+                array_id=job["batch"], array_min=min(indices), array_max=max(indices),
+                array_count=len(indices), token=job["token"], attempt=job["attempt"],
+                gpu_ids=json.loads(job["gpu_ids"]))

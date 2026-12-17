@@ -1,0 +1,59 @@
+"""Private, versioned installation on Linux. No sudo, services, or package downloads."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def install(source, home):
+    os.umask(0o077)
+    if sys.platform != "linux" or sys.version_info < (3, 11):
+        raise SystemExit("Linux with Python 3.11 or newer is required")
+    release_root = home / ".local/share/cloudcluster/releases"
+    entry = home / ".local/bin/ccq"
+    if entry.is_symlink():
+        if entry.resolve().parent.parent != release_root or entry.resolve().name != "ccq":
+            raise SystemExit("Another ccq link is already installed")
+    elif entry.exists():
+        raise SystemExit("An unrelated ccq command is already installed")
+    manifest = {name: hashlib.sha256(data.encode()).hexdigest() for name, data in source.items()}
+    checksums = json.dumps(manifest, sort_keys=True, indent=2)
+    release = release_root / hashlib.sha256(checksums.encode()).hexdigest()[:20]
+    release_root.mkdir(parents=True, exist_ok=True)
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    if not release.exists():
+        stage = Path(tempfile.mkdtemp(prefix=".stage-", dir=release_root))
+        try:
+            for name, data in source.items():
+                path = stage / name
+                if path.resolve() != path or not path.is_relative_to(stage):
+                    raise ValueError("Invalid package path")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data.encode())
+            (stage / "MANIFEST.json").write_text(checksums)
+            (stage / "ccq").chmod(0o700)
+            stage.rename(release)
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage)
+    for name, checksum in manifest.items():
+        if hashlib.sha256((release / name).read_bytes()).hexdigest() != checksum:
+            raise ValueError("Installed release failed integrity check")
+    if (release / "MANIFEST.json").read_text() != checksums:
+        raise ValueError("Inconsistent installed manifest")
+    version = subprocess.check_output([release / "ccq", "--version"], text=True).strip()
+    link = entry.with_name(".ccq-" + str(os.getpid()))
+    link.symlink_to(release / "ccq")
+    try:
+        link.replace(entry)
+    finally:
+        link.unlink(missing_ok=True)
+    print(json.dumps(dict(version=version, installed=str(entry), release=str(release), files=len(source))))
+
+
+if __name__ == "__main__":
+    install(json.load(sys.stdin), Path.home())

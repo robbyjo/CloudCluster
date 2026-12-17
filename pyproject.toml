@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cloudcluster-queue"
+version = "0.1.0"
+description = "Durable batch queue for existing Linux cloud workers"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+ccq = "cloudcluster.cli:main"
+
+[tool.setuptools]
+packages = ["cloudcluster"]

@@ -1,0 +1,60 @@
+# Observing the existing irQTL queues
+
+Run `ccq irqtl` on the results coordinator to print a JSON summary. To inspect a
+private copy of the reports with the same directory layout, run
+`ccq irqtl --root /path/to/output`. The default root is
+`/mnt/disks/sdb/irqtl-analysis/output`.
+
+The command reads six files and exits. It does not connect to workers, inspect
+assignments, run irQTL scripts, change limits or submit work. It reports only
+aggregate numbers, fixed labels, a timestamp and a publisher verification flag.
+Keep the original reports on authorized storage. They may contain more detail
+than this summary.
+
+## Reading the summary
+
+| Field | Meaning |
+| --- | --- |
+| `status` | `ok` means the checked reports passed these consistency checks. `attention` flags a hold, disk pressure or census issue. `unknown` takes precedence for absent, old, invalid or incomplete reports. |
+| `queues` | Active, queued and failed model counts from each dispatcher. A historical failed attempt may have a verified replacement. |
+| `census` | Counts of accepted results, families without candidates, remaining families, unresolved failures and receipt errors. For each assay, accepted + no candidates + remaining must equal target. `publisher_verified` is the V4 observer's assessment. CloudCluster does no scientific validation. |
+| `capacity` | Raw slot balance, reported physical host count, zero caps in the maintenance registry, and independent workspace slots. Multiple lanes on the same host count once for physical host totals. |
+| `disk` | Expected and observed reporters, volume status counts and the smallest free-space margin above a configured floor, in GiB. The report omits outstanding write commitments. |
+| `alerts` | Fixed diagnostic labels. `census.alerts` refers to the upstream alert count. Inspect the existing irQTL monitor privately for details. |
+
+**A positive slot balance cannot authorize an allocation.** The ledger sums
+`max(0, total_slots - eQTL_active - reserved_irQTL)` over published lanes
+before physical caps. During a drain, `maintenance.all_zero` can appear
+alongside positive `reported_slots_before_caps` and finishing jobs. A separate
+workspace publisher can also advertise slots. `maintenance.partial_zero`
+means at least one observed host has a zero cap. Missing host entries can
+indicate dynamic control. Other limits, owner locks, transfers, GPU grants,
+local work and cross-project holds are outside this check. Even a clean
+summary cannot establish that the host is idle or safe to reboot.
+
+## Sources and freshness
+
+The table uses `M` for `20261208T174159Z_gcp-capacity-review/metadata`.
+Each path is relative to the selected output root.
+
+| Source | File | Maximum age |
+| --- | --- | --- |
+| eQTL | `M/trans-eqtl-production-progress.json` | 180 seconds |
+| irQTL | `M/trans-ir-full-production-progress.json` | 180 seconds |
+| Ledger | `M/trans-shared-capacity.json` | 180 seconds |
+| Maintenance | `M/trans-secondary-cuda-hosts.json`, field `max_combined_native_models` | Static configuration |
+| Census | `20261210T145850Z_conditional-trans-retry/artifacts/conditional-trans-completion/latest.json` | 405 seconds |
+| Disk | `20261209T183610Z_conditional-trans-disk-watch/metadata/disk-latest.json` | 135 seconds |
+
+Reports are sampled sequentially, so observations can straddle a change.
+The snapshot uses the publisher's timezone-aware `utc` timestamp. It withholds
+old reports and timestamps more than five seconds ahead. A publisher may stop
+when work ends, in which case the snapshot eventually reports `unknown`.
+Each input must be a regular file no larger than 4 MiB at its original path.
+Use trusted, stable directories without symlinks. Missing sources have no
+fallback to individual assignments or scientific outputs.
+
+The adapter targets the December 2026 conditional trans deployment. It is
+independent of CloudCluster admission controls. Keep the existing dispatchers
+in charge of their queues. Do not point a second worker at their active runs,
+reuse working directories or resubmit an analysis because a monitor is stale.

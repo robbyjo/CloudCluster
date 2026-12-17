@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+export PYTHONPATH="$(dirname "$(readlink -f "$0")")"
+export PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 PYTHONDONTWRITEBYTECODE=1
+exec /usr/bin/python3 -B -P -m cloudcluster "$@"

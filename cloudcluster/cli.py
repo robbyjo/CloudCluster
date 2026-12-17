@@ -1,0 +1,251 @@
+"""Operator and batch-submission CLI."""
+import argparse
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import time
+from contextlib import closing
+from pathlib import Path
+
+from . import __version__, irqtl, spec, transfer, worker
+from .queue import Queue, ACTIVE, FAILURE_LIMIT, STALE_SECONDS
+
+DEFAULT = Path.home() / ".local/state/cloudcluster"
+
+
+def arguments(argv):
+    p = argparse.ArgumentParser(prog="ccq", description="CloudCluster job coordinator", allow_abbrev=False)
+    p.add_argument("--version", action="version", version=__version__)
+    p.add_argument("--state", type=Path, default=os.environ.get("CCQ_STATE", DEFAULT))
+    p.add_argument("--json", action="store_true", help="Print machine-readable queue listings")
+    sub = p.add_subparsers(dest="command", required=True)
+    sub.add_parser("init", help="Initialize a drained cluster")
+    sub.add_parser("submit", help="Submit a Bash job or array. See ccq submit --help", add_help=False)
+    sub.add_parser("status", help="Cluster holds, capacity, jobs and failure streaks")
+    sub.add_parser("nodes", help="Show worker registration, reservations and freshness")
+    q = sub.add_parser("queue", help="List tasks and their current state")
+    q.add_argument("--project")
+    q.add_argument("--batch", type=int)
+    q.add_argument("--active", action="store_true")
+    q = sub.add_parser("events", help="Recent transitions, newest first")
+    q.add_argument("--limit", type=int, default=50)
+    q = sub.add_parser("show", help="Inspect an immutable submission, attempts and receipts")
+    q.add_argument("job", type=int)
+    q = sub.add_parser("explain", help="Explain pending work against the latest worker reports")
+    q.add_argument("job", type=int)
+    for name in ("logs", "verify"):
+        q = sub.add_parser(name, help="Read returned logs" if name == "logs" else "Recheck returned file hashes")
+        q.add_argument("job", type=int)
+        q.add_argument("--attempt", type=int)
+        if name == "logs":
+            q.add_argument("--stderr", action="store_true")
+    q = sub.add_parser("cancel", help="Cancel one task or a whole array")
+    q.add_argument("job", type=int)
+    q.add_argument("--batch", action="store_true")
+    q = sub.add_parser("lost", help="Release a reconciled attempt without automatic retry")
+    q.add_argument("job", type=int)
+    q.add_argument("--token", required=True)
+    q.add_argument("--reason", required=True)
+    q.add_argument("--confirm-stopped", action="store_true", required=True)
+    for name in ("drain", "resume"):
+        q = sub.add_parser(name, help=f"{name.title()} cluster or a single node")
+        q.add_argument("--node")
+        if name == "drain":
+            q.add_argument("--reason", default="Operator hold")
+    q = sub.add_parser("reset-failures", help="Clear one scoped hold after investigation")
+    q.add_argument("node")
+    q.add_argument("project")
+    q.add_argument("partition")
+    q = sub.add_parser("register", help="Register an existing worker. New nodes start drained.")
+    q.add_argument("node")
+    q.add_argument("--provider", type=spec._label, default="local", help="Inventory tag, e.g. gcp")
+    q.add_argument("--zone", default="")
+    q.add_argument("--slots", type=int, default=1)
+    q.add_argument("--cpus", type=int, required=True)
+    q.add_argument("--mem", dest="memory_mb", type=spec._size, required=True)
+    q.add_argument("--scratch", dest="scratch_mb", type=spec._size, default=0)
+    q.add_argument("--reserve", dest="reserve_mb", type=lambda s: spec._size(s, 0), default=1024)
+    q.add_argument("--gpu-ids", default="", help="Comma separated device IDs")
+    q.add_argument("--gpu-type", default="")
+    q.add_argument("--partition", dest="partitions", action="append", type=spec._label)
+    q.add_argument("--project", dest="projects", action="append", type=spec._label, default=[])
+    q = sub.add_parser("worker", help="Run a local worker or pull jobs from a coordinator via SSH")
+    q.add_argument("node", type=spec._label)
+    q.add_argument("--coordinator", help="user@host or configured SSH alias")
+    q.add_argument("--spool", type=Path)
+    q.add_argument("--interval", type=float, default=10)
+    mode = q.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true")
+    mode.add_argument("--until-idle", action="store_true")
+    q = sub.add_parser("irqtl", help="Read existing aggregate project monitors only")
+    q.add_argument("--root", type=Path, default=irqtl.DEFAULT_ROOT)
+    sub.add_parser("_rpc", help="Internal worker channel over standard input")
+    args, rest = p.parse_known_args(argv)
+    if args.command == "submit":
+        args.spec = spec.parse_submit(rest)
+    elif rest:
+        p.error("unexpected arguments " + " ".join(rest))
+    return args
+
+
+def nodes(q):
+    items = []
+    for row in q.sql("SELECT * FROM nodes ORDER BY name"):
+        cfg = json.loads(row["config"])
+        seen = row["seen"]
+        age = None if seen is None else int(time.time() - seen)
+        health = "NEVER" if age is None else "STALE" if age > STALE_SECONDS or age < -5 else "ONLINE"
+        resources, devices, slots = q.remaining(row["name"], cfg, row["free_mb"] or 0)
+        hold = q.hold() or row["hold"]
+        items.append(dict(node=row["name"], health=health, age_seconds=age, hold=row["hold"],
+                          cluster_hold=q.hold(), configured=cfg, observed_free_mb=row["free_mb"],
+                          remaining=dict(resources, gpu_ids=devices, slots=slots),
+                          active=cfg["slots"]-slots, admitting=not hold and health == "ONLINE"
+                          and slots > 0 and resources["scratch_mb"] >= 0 and resources["cpus"] > 0
+                          and resources["memory_mb"] > 0))
+    return items
+
+
+def explain(q, job_id):
+    job = show(q, job_id)
+    answer = dict(job=job_id, status=job["status"], node=job["node"], detail=job["detail"])
+    if job["status"] != "PENDING":
+        return answer
+    answer.update(cluster_hold=q.hold(), workers={})
+    for node in nodes(q):
+        free = node["remaining"].copy()
+        devices, slots = free.pop("gpu_ids"), free.pop("slots")
+        why, _ = q.constraints(job["batch"], job["spec"], node["node"], node["configured"],
+                               free, devices, slots)
+        if node["hold"]:
+            why.insert(0, "node hold: " + node["hold"])
+        if node["health"] != "ONLINE":
+            why.insert(0, "heartbeat: " + node["health"])
+        answer["workers"][node["node"]] = why
+    if not answer["workers"]:
+        answer["detail"] = "No nodes registered"
+    elif not answer["cluster_hold"] and any(not v for v in answer["workers"].values()):
+        answer["detail"] = "Eligible on a future poll, subject to priority and competing tasks"
+    return answer
+
+
+def listing(q, args):
+    rows = []
+    for row in q.sql("""SELECT j.id,j.batch,j.idx,b.project,b.name,j.priority,j.status,j.attempt,
+                        j.node,j.detail,n.seen FROM jobs j JOIN batches b ON j.batch=b.id
+                        LEFT JOIN nodes n ON j.node=n.name ORDER BY j.id"""):
+        if args.project and row["project"] != args.project:
+            continue
+        if args.batch is not None and row["batch"] != args.batch:
+            continue
+        if args.active and row["status"] not in (*ACTIVE, "PENDING"):
+            continue
+        data = dict(row)
+        seen = data.pop("seen")
+        if row["status"] in ACTIVE and seen and time.time()-seen > STALE_SECONDS:
+            data["detail"] = "STALE heartbeat. Reservation retained."
+        rows.append(data)
+    if args.json:
+        return rows
+    cols = ["id", "batch", "idx", "project", "name", "priority", "status", "attempt", "node", "detail"]
+    table = [[k.upper() for k in cols]] + [[str(r[k]) if r[k] is not None else "-" for k in cols] for r in rows]
+    widths = [max(map(len, col)) for col in zip(*table)]
+    for row in table:
+        print("  ".join(x.ljust(w) for x, w in zip(row, widths)).rstrip())
+
+
+def show(q, job):
+    row = dict(q.one("""SELECT j.*,b.created,b.spec,b.digest FROM jobs j JOIN batches b ON
+                      b.id=j.batch WHERE j.id=?""", job))
+    row["spec"] = json.loads(row["spec"])
+    row["attempts"] = []
+    for r in q.sql("SELECT * FROM attempts WHERE job=? ORDER BY number", (job,)):
+        item = dict(r)
+        if item["receipt"]:
+            item["receipt"] = json.loads(item["receipt"])
+            item["directory"] = str(transfer.destination(q, job, item["number"]))
+        row["attempts"].append(item)
+    return row
+
+
+def operate(q, a):
+    match a.command:
+        case "init":
+            return dict(state=str(q.root), hold=q.hold())
+        case "submit":
+            return q.submit(a.spec)
+        case "queue":
+            return listing(q, a)
+        case "register":
+            keys = ("slots", "cpus", "memory_mb", "scratch_mb", "reserve_mb", "projects",
+                    "provider", "zone", "gpu_type")
+            config = {k: getattr(a, k) for k in keys}
+            config["partitions"] = a.partitions or ["default"]
+            config["gpu_ids"] = a.gpu_ids.split(",") if a.gpu_ids else []
+            q.register(a.node, config)
+            return dict(node=a.node, config=config, hold=q.one("SELECT hold FROM nodes WHERE name=?", a.node)[0])
+        case "drain" | "resume":
+            if a.command == "drain" and not a.reason.strip():
+                raise ValueError("Supply a hold reason")
+            reason = a.reason if a.command == "drain" else ""
+            q.set_hold(reason, a.node)
+            return dict(scope=a.node or "cluster", hold=reason)
+        case "cancel":
+            q.cancel(a.job, a.batch)
+        case "lost":
+            q.resolve_lost(a.job, a.token, a.reason)
+        case "reset-failures":
+            q.reset_failures(a.node, a.project, a.partition)
+        case "show":
+            return show(q, a.job)
+        case "explain":
+            return explain(q, a.job)
+        case "events":
+            return [dict(r) for r in q.sql("SELECT * FROM events ORDER BY seq DESC LIMIT ?", (a.limit,))]
+        case "nodes":
+            return nodes(q)
+        case "status":
+            counts = dict(q.sql("SELECT status,count(*) FROM jobs GROUP BY status"))
+            holds = [dict(r) for r in q.sql("SELECT * FROM failures WHERE streak>=?", (FAILURE_LIMIT,))]
+            return dict(hold=q.hold(), tasks=counts, nodes=nodes(q), failure_holds=holds)
+        case "logs" | "verify":
+            number = a.attempt if a.attempt is not None else q.one("SELECT attempt FROM jobs WHERE id=?", a.job)[0]
+            r = q.one("SELECT receipt FROM attempts WHERE job=? AND number=?", a.job, number)
+            if not r[0]:
+                raise ValueError("No returned receipt for this attempt yet")
+            directory = transfer.destination(q, a.job, number)
+            if a.command == "verify":
+                return transfer.verify(directory, json.loads(r[0]))
+            with (directory / ("stderr.log" if a.stderr else "stdout.log")).open("rb") as f:
+                shutil.copyfileobj(f, sys.stdout.buffer)
+        case "_rpc":
+            transfer.serve(q, sys.stdin.buffer, sys.stdout.buffer)
+
+
+def run(a):
+    if a.command == "irqtl":
+        return irqtl.observe(a.root)
+    if a.command == "worker":
+        spool = a.spool or a.state / "workers" / a.node
+        cmd = worker.command(a.state, a.coordinator)
+        with closing(worker.Worker(spool, a.node, cmd)) as w:
+            w.run(a.interval, a.once, a.until_idle)
+        return
+    with closing(Queue(a.state, create=a.command == "init")) as q:
+        return operate(q, a)
+
+
+def main(argv=None):
+    os.umask(0o077)
+    try:
+        result = run(arguments(argv))
+        if result is not None:
+            print(json.dumps(result, indent=2))
+        return 0
+    except (ValueError, OSError, EOFError, sqlite3.Error, KeyError, OverflowError) as exc:
+        print(f"ccq: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
