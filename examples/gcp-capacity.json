@@ -1,0 +1,60 @@
+{
+  "provider": "gcp",
+  "project": "example-project",
+  "zone": "us-central1-a",
+  "prefix": "ccq-demo",
+  "allow_changes": false,
+  "max_nodes": 4,
+  "max_new_nodes": 2,
+  "max_hourly_usd": 0.4,
+  "idle_grace_seconds": 1800,
+  "max_storage_gb": 200,
+  "max_storage_monthly_usd": 20,
+  "storage_rates": {
+    "pd-standard": 0.04,
+    "pd-balanced": 0.1,
+    "pd-ssd": 0.17
+  },
+  "restart_tolerant_projects": [
+    "demo"
+  ],
+  "offers": [
+    {
+      "name": "small",
+      "machine_type": "e2-standard-2",
+      "image": "projects/example-project/global/images/ccq-worker-v1",
+      "boot_gb": 20,
+      "disposable_boot": false,
+      "hourly_usd": 0.09,
+      "capacity": {
+        "slots": 2,
+        "cpus": 2,
+        "memory_mb": 6144,
+        "scratch_mb": 4096,
+        "reserve_mb": 2048,
+        "projects": [
+          "demo"
+        ]
+      }
+    },
+    {
+      "name": "spot-small",
+      "machine_type": "e2-standard-2",
+      "image": "projects/example-project/global/images/ccq-worker-v1",
+      "boot_gb": 20,
+      "disposable_boot": false,
+      "hourly_usd": 0.035,
+      "spot": true,
+      "capacity": {
+        "slots": 2,
+        "cpus": 2,
+        "memory_mb": 6144,
+        "scratch_mb": 4096,
+        "reserve_mb": 2048,
+        "projects": [
+          "demo"
+        ]
+      }
+    }
+  ]
+}

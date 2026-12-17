@@ -12,7 +12,8 @@ PROFILE = ROOT / ".ccq/connection.json"
 
 def bundle():
     paths = ["cloudcluster/*.py", "tests/test_*.py", "docs/*.md", "examples/*.sh",
-             "examples/*.service", "README.md", "pyproject.toml", "LICENSE"]
+             "examples/*.service", "examples/*.timer", "examples/gcp-capacity.json",
+             "examples/empty-inventory.json", "README.md", "pyproject.toml", "LICENSE"]
     files = {f.relative_to(ROOT).as_posix(): f.read_text(encoding="utf-8")
              for pattern in paths for f in ROOT.glob(pattern)}
     files["ccq"] = (ROOT / "tools/ccq").read_text(encoding="utf-8")

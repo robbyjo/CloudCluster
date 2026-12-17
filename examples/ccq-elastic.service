@@ -1,0 +1,11 @@
+[Unit]
+Description=Reconcile one CloudCluster compute change
+After=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+# Opt in only after checking capacity.json, site policy and the private image.
+# Boot disks are retained. No data disk is detached or deleted.
+ExecStart=%h/.local/bin/ccq cloud --config %h/.config/cloudcluster/capacity.json sync --execute --retire-idle
+TimeoutStartSec=30min

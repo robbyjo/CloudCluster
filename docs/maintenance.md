@@ -1,5 +1,7 @@
 # Software updates and reboots
 
+For recurring updates, reboot detection, rolling worker restarts and automatic recovery, see [scheduled Linux updates](continuous-updates.md). This guide covers manually managed tickets.
+
 A maintenance ticket records a durable hold on one Linux worker or the coordinator. The CLI gives you a snapshot and exits. When waiting for results, the coordinator needs no polling process. Workers contact it over their existing SSH channels. If it is unavailable, continuous workers retry with randomized delays up to two minutes.
 
 | Target | What stops | What can continue |

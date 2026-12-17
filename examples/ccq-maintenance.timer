@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the coordinator's maintenance schedule after startup and between runs
+
+[Timer]
+OnStartupSec=2min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=30s
+Unit=ccq-maintenance.service
+
+[Install]
+WantedBy=timers.target

@@ -7,7 +7,7 @@ import re
 import shutil
 from contextlib import contextmanager, nullcontext
 
-from . import maintenance
+from . import automatic, maintenance
 from .queue import digest, encode
 
 CHUNK = 1024 * 1024
@@ -191,6 +191,8 @@ def serve(queue, source, sink):
                 result = maintenance.claim(queue, *who, data["ticket"], data["boot"])
             case "update_result" if data["node"]:
                 result = maintenance.result(queue, *who, data["ticket"], data["code"])
+            case "automatic_result" if data["node"]:
+                result = automatic.record(queue, *who, data["grant"], data["code"])
             case "begin":
                 result = queue.begin(*who, data["token"])
             case "unknown":

@@ -1,0 +1,11 @@
+[Unit]
+Description=Advance scheduled CloudCluster coordinator maintenance
+After=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+# Keep the same state directory as the coordinator's SSH commands.
+ExecStart=%h/.local/bin/ccq maintenance tick --update-hook /usr/local/libexec/ccq-update --health-hook /usr/local/libexec/ccq-health
+# Package transactions can take longer than the normal startup timeout.
+TimeoutStartSec=infinity

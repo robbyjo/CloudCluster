@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import maintenance
+from . import automatic, fleet, maintenance
 
 ACTIVE = ("ASSIGNED", "RUNNING", "CANCELLING", "UNKNOWN")
 FINAL = ("SUCCEEDED", "FAILED", "TIMEOUT", "CANCELLED", "BLOCKED", "LOST")
@@ -76,6 +76,10 @@ class Queue:
         # Additive upgrade for existing queues, with no rewrite of jobs or receipts.
         if not self.sql("SELECT 1 FROM sqlite_master WHERE name='one_window'").fetchone():
             self.db.executescript(maintenance.SCHEMA)
+        if not self.sql("SELECT 1 FROM sqlite_master WHERE name='update_plans'").fetchone():
+            self.db.executescript(automatic.SCHEMA)
+        if not self.sql("SELECT 1 FROM sqlite_master WHERE name='cloud_serial'").fetchone():
+            self.db.executescript(fleet.SCHEMA)
 
     def close(self):
         self.db.close()
@@ -114,9 +118,15 @@ class Queue:
         if len(ids) != len(set(ids)) or any(not re.fullmatch(r"[A-Za-z0-9_-]+", x) for x in ids):
             raise ValueError("Supply distinct GPU IDs")
         with self.transaction():
+            fleet.guard(self, name)
             old = self.sql("SELECT * FROM nodes WHERE name=?", (name,)).fetchone()
             if old and old["config"] == encode(config):
                 return
+            if old and fleet.binding(self, name):
+                original = json.loads(old["config"])
+                original.update(scratch_mb=config["scratch_mb"], reserve_mb=config["reserve_mb"])
+                if config != original:
+                    raise ValueError("Only scratch and reserve may change for a bound cloud worker")
             if old and maintenance.active(self, name):
                 raise ValueError("Finish or abort maintenance before reconfiguring this node")
             if old and (not old["hold"] or self.active(name)):
@@ -127,6 +137,11 @@ class Queue:
 
     def set_hold(self, reason, node=None):
         with self.transaction():
+            if not reason:
+                fleet.guard(self, node)
+                bound = fleet.binding(self, node) if node else None
+                if bound and bound["state"] != "ACTIVE":
+                    raise ValueError("Cloud worker has not joined or is retired")
             window = maintenance.active(self, node or maintenance.COORDINATOR)
             if window:
                 if not reason:
@@ -315,8 +330,13 @@ class Queue:
             self.sql("UPDATE nodes SET identity=?,seen=?,free_mb=? WHERE name=?",
                      (identity, time.time(), free_mb, node))
             maintenance.record_report(self, node, report)
-            hold = self.hold() or row["hold"] or maintenance.shared_hold(self, node)
-            if not hold:
+            fleet.heartbeat(self, node, report, free_mb)
+            grant = None
+            if report and report.get("automatic") is True:
+                grant = automatic.next_action(self, node)
+            hold = (self.hold() or self.one("SELECT hold FROM nodes WHERE name=?", node)[0]
+                    or maintenance.shared_hold(self, node))
+            if not hold and not automatic.defer_allocation(self, node, report):
                 self.allocate(node, json.loads(row["config"]), free_mb)
             jobs = []
             for job in self.active(node):
@@ -326,7 +346,7 @@ class Queue:
                     if not self.paused(node, spec):
                         item["request"] = request(job, spec)
                 jobs.append(item)
-            return dict(hold=hold, jobs=jobs, update_ticket=maintenance.offer(self, node))
+            return dict(hold=hold, jobs=jobs, update_ticket=maintenance.offer(self, node), automatic=grant)
 
     def begin(self, node, identity, token):
         """One launch grant per token. A lost acknowledgement requires reconciliation."""

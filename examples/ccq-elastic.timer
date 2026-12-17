@@ -1,0 +1,11 @@
+[Unit]
+Description=Check CloudCluster demand and idle workers
+
+[Timer]
+OnStartupSec=5min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=30s
+Unit=ccq-elastic.service
+
+[Install]
+WantedBy=timers.target

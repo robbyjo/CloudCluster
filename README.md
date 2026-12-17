@@ -1,4 +1,4 @@
-# CloudCluster 0.2
+# CloudCluster 0.3
 
 CloudCluster is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
 
@@ -8,9 +8,19 @@ CloudCluster queues trusted Bash jobs on existing Linux machines. Its coordinato
 
 ## Software updates and reboots
 
+[Scheduled updates](docs/continuous-updates.md) can run once or recur. Configure the local update and health hooks first. Use `ccq maintenance schedule --all-nodes --every-hours 24` to update idle workers one at a time. Use `ccq maintenance schedule --coordinator --every-hours 168` with the coordinator timer to schedule it independently. Updates that need no reboot complete on the same boot. A requested reboot requires a changed boot ID and passing health checks before automatic recovery. Add `--no-reboot` to require approval for each requested reboot.
+
 Use `ccq maintenance start --node worker01 --reason "OS update"` for one worker or `ccq maintenance start --coordinator --reason "OS update"` for the coordinator. Each returns a ticket immediately. Check it with `ccq maintenance status`. Starting a ticket holds launches without changing software or rebooting a host.
 
 The coordinator can reboot while independent jobs continue on other machines. Workers retain results locally and deliver them on reconnection. The coordinator never needs to poll for completion. See [maintenance instructions](docs/maintenance.md) for site-managed updates, optional local hooks and postboot checks.
+
+## Cost-aware GCP capacity
+
+Use [the capacity guide](docs/elasticity.md) to compare VM offers, provision workers for queued jobs, retire idle machines, and add, grow, detach or delete managed disks. Cloud operations are opt-in. Start with an offline preview using the example rates and an empty inventory.
+
+```bash
+ccq cloud --config examples/gcp-capacity.json --inventory examples/empty-inventory.json plan
+```
 
 ## Check the GCP installation from Windows
 
@@ -58,7 +68,7 @@ printf 'Demo state retained in %s\n' "$CCQ_STATE"
 3. From that worker, start `ccq worker worker01 --coordinator user@coordinator` using an existing authenticated SSH route with a verified known host. It uses the coordinator's default state. The local worker option omits `--coordinator`. See the [optional user service](examples/cloudcluster-worker.service). The installer never enables a service.
 4. Confirm the heartbeat, storage, project, partition and holds with `ccq nodes`. Only release a dedicated, available node with `ccq resume --node worker01`. A separate `ccq resume` opens the cluster when appropriate. Keep production holds in place through maintenance and never double-book capacity owned by other schedulers.
 
-The scheduler uses provider-independent workers. Provider and zone are inventory labels. The same transport can serve Linux nodes on AWS, Azure or other infrastructure with a trusted SSH path. VM provisioning, cloud IAM, autoscaling and billing controls are outside this release. Each task runs on one worker. Project names route tasks within a single trusted account and provide no tenant isolation. CPU, memory, GPU and scratch reservations govern dispatch. Only wall time and routine process-group termination are enforced by the runner.
+The scheduler uses provider-independent workers. The same transport can serve Linux nodes on AWS, Azure or other infrastructure with a trusted SSH path. Automated provisioning currently supports GCP only. Cloud IAM and billing policies remain site-managed. Each task runs on one worker. Project names route tasks within a single trusted account and provide no tenant isolation. CPU, memory, GPU and scratch reservations govern dispatch. Only wall time and routine process-group termination are enforced by the runner.
 
 ## Tests
 

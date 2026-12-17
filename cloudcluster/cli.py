@@ -9,7 +9,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from . import __version__, irqtl, maintenance, spec, transfer, update, worker
+from . import __version__, automatic, cloud, irqtl, maintenance, spec, transfer, update, worker
 from .queue import Queue, ACTIVE, FAILURE_LIMIT, STALE_SECONDS
 
 DEFAULT = Path.home() / ".local/state/cloudcluster"
@@ -21,6 +21,7 @@ def arguments(argv):
     p.add_argument("--state", type=Path, default=os.environ.get("CCQ_STATE", DEFAULT))
     p.add_argument("--json", action="store_true", help="Print machine-readable queue listings")
     sub = p.add_subparsers(dest="command", required=True)
+    cloud.arguments(sub)
     sub.add_parser("init", help="Initialize a drained cluster")
     sub.add_parser("submit", help="Submit a Bash job or array. See ccq submit --help", add_help=False)
     sub.add_parser("status", help="Cluster holds, capacity, jobs and failure streaks")
@@ -74,17 +75,36 @@ def arguments(argv):
     q = sub.add_parser("worker", help="Run a local worker or pull jobs from a coordinator via SSH")
     q.add_argument("node", type=spec._label)
     q.add_argument("--coordinator", help="user@host or configured SSH alias")
+    q.add_argument("--instance-id", default=os.environ.get("CCQ_INSTANCE_ID"),
+                   help="Immutable VM ID for a CloudCluster-provisioned worker")
     q.add_argument("--spool", type=Path)
     q.add_argument("--systemd-scope", action="store_true",
                    help="Isolate each attempt in its own user systemd scope on Linux")
     q.add_argument("--maintenance-hook", type=Path,
                    help="Opt in to authorized update and reboot tickets using this local executable")
+    q.add_argument("--update-hook", type=Path, help="Local update and reboot actions for scheduled work")
+    q.add_argument("--health-hook", type=Path, help="Local health check required for automatic recovery")
     q.add_argument("--interval", type=float, default=10)
     mode = q.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true")
     mode.add_argument("--until-idle", action="store_true")
     m = sub.add_parser("maintenance", help="Coordinate rolling software updates and reboots")
     actions = m.add_subparsers(dest="action", required=True)
+    for action in ("schedule", "unschedule"):
+        q = actions.add_parser(action, allow_abbrev=False, help=f"{action.title()} automatic maintenance")
+        target = q.add_mutually_exclusive_group(required=True)
+        target.add_argument("--node", type=spec._label)
+        target.add_argument("--all-nodes", action="store_true")
+        target.add_argument("--coordinator", action="store_true")
+        if action == "schedule":
+            q.add_argument("--every-hours", type=int, default=0, help="Repeat after success, default once")
+            q.add_argument("--no-reboot", action="store_true", help="Require separate reboot approval")
+    actions.add_parser("plans", help="Show update schedules")
+    q = actions.add_parser("allow-reboot", help="Approve a requested reboot for one ticket")
+    q.add_argument("ticket", type=int)
+    q = actions.add_parser("tick", allow_abbrev=False, help="Advance coordinator maintenance once")
+    q.add_argument("--update-hook", type=Path, required=True)
+    q.add_argument("--health-hook", type=Path, required=True)
     q = actions.add_parser("start", help="Hold new grants immediately and return a ticket")
     target = q.add_mutually_exclusive_group(required=True)
     target.add_argument("--node", type=spec._label)
@@ -201,6 +221,18 @@ def show(q, job):
 
 
 def maintain(q, a):
+    if a.action in ("schedule", "unschedule"):
+        targets = [a.node or maintenance.COORDINATOR]
+        if a.all_nodes:
+            targets = [r[0] for r in q.sql("SELECT name FROM nodes ORDER BY name")]
+        return automatic.schedule(q, targets, getattr(a, "every_hours", 0),
+                                  allow_reboot=not getattr(a, "no_reboot", False), cancel=a.action == "unschedule")
+    if a.action == "plans":
+        return automatic.plans(q)
+    if a.action == "tick":
+        return automatic.tick(q, a.update_hook, a.health_hook)
+    if a.action == "allow-reboot":
+        return automatic.approve_reboot(q, a.ticket)
     if a.action == "start":
         return maintenance.start(q, a.node or maintenance.COORDINATOR, a.reason, a.target_version)
     if a.action == "status":
@@ -231,6 +263,8 @@ def maintain(q, a):
 
 def operate(q, a):
     match a.command:
+        case "cloud":
+            return cloud.run(q, a)
         case "init":
             return dict(state=str(q.root), hold=q.hold())
         case "submit":
@@ -293,7 +327,8 @@ def run(a):
         spool = a.spool or a.state / "workers" / a.node
         cmd = worker.command(a.state, a.coordinator)
         with closing(worker.Worker(spool, a.node, cmd, systemd_scope=a.systemd_scope,
-                                   maintenance_hook=a.maintenance_hook)) as w:
+                                   maintenance_hook=a.maintenance_hook, update_hook=a.update_hook,
+                                   health_hook=a.health_hook, instance_id=a.instance_id)) as w:
             w.run(a.interval, a.once, a.until_idle)
         return
     with closing(Queue(a.state, create=a.command == "init")) as q:
@@ -307,7 +342,7 @@ def main(argv=None):
         if result is not None:
             print(json.dumps(result, indent=2))
         return 0
-    except (ValueError, OSError, EOFError, sqlite3.Error, KeyError, OverflowError) as exc:
+    except (ValueError, OSError, EOFError, sqlite3.Error, KeyError, OverflowError, RuntimeError) as exc:
         print(f"ccq: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

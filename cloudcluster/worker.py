@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import maintenance, update
+from . import automatic, maintenance, update
 from .queue import digest, encode
 from .runner import _publish, _sync_dir
 from .transfer import CHUNK, validate
@@ -107,7 +107,13 @@ def scope_prefix():
 
 
 class Worker:
-    def __init__(self, spool, node, cmd, *, systemd_scope=False, maintenance_hook=None):
+    def __init__(self, spool, node, cmd, *, systemd_scope=False, maintenance_hook=None,
+                 update_hook=None, health_hook=None, instance_id=None):
+        self.instance_id = instance_id
+        if bool(update_hook) != bool(health_hook):
+            raise ValueError("Scheduled maintenance requires both an update hook and a health hook")
+        self.update_hook = update.check_hook(update_hook) if update_hook else None
+        self.health_hook = update.check_hook(health_hook) if health_hook else None
         self.maintenance_hook = update.check_hook(maintenance_hook) if maintenance_hook else None
         self.scope = scope_prefix() if systemd_scope else []
         self.spool = Path(spool).resolve()
@@ -228,6 +234,9 @@ class Worker:
         self.children = [p for p in self.children if p.poll() is None]
         free = shutil.disk_usage(self.spool).free // 1048576
         report = maintenance.heartbeat(self.pending_returns(), self.maintenance_hook)
+        report["instance_id"] = self.instance_id
+        report["scheduled"] = bool(self.update_hook)
+        report["automatic"] = bool(self.update_hook and not self.children and not report["pending"])
         response = self.channel.call("poll", free_mb=free, report=report)
         jobs = response["jobs"]
         errors = []
@@ -276,9 +285,20 @@ class Worker:
             raise ValueError(" | ".join(errors))
         if response.get("update_ticket"):
             self.apply_update(response["update_ticket"], report["boot"])
+        grant = response.get("automatic")
+        follow_up = False
+        if grant:
+            if not report["automatic"] or jobs or not response["hold"] or self.pending_returns():
+                raise ValueError("Unexpected scheduled maintenance grant")
+            code = automatic.run_host_action(grant, self.update_hook, self.health_hook,
+                                             self.spool / "maintenance")
+            state = self.channel.call("automatic_result", grant=grant, code=code)
+            if state["phase"] == "FAILED":
+                raise ValueError("Scheduled maintenance failed. Target remains held.")
+            follow_up = grant["action"] == "update" and state["phase"] in ("VERIFYING", "NEEDS_REBOOT")
         # Send a final heartbeat after resolving a lost acknowledgment, even
         # when the committed job no longer appears in the coordinator's poll.
-        return len(jobs) or report["pending"]
+        return len(jobs) or report["pending"] or int(follow_up)
 
     def run(self, interval, once=False, until_idle=False):
         if not 0.1 <= interval <= 120:

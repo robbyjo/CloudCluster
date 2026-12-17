@@ -4,7 +4,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import __version__
+from . import __version__, fleet
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS worker_reports (
@@ -153,7 +153,7 @@ def status(q, ticket, *, confirmed_update=False):
                 break
     phase = ticket["phase"]
     wanted = ticket["target_version"]
-    if phase in ("DRAINING", "ARMED") and rebooted:
+    if phase in ("DRAINING", "ARMED", "SCHEDULED", "UPDATING", "VERIFYING", "NEEDS_REBOOT") and rebooted:
         issues.append("Unexpected boot change before maintenance grant")
     if phase == "FAILED":
         issues.append("Update failed. Inspect the host log before recovery")
@@ -182,22 +182,28 @@ def start(q, target, reason, target_version=None):
     if not reason.strip():
         raise ValueError("Provide a maintenance reason")
     with q.transaction():
-        if active(q, target):
-            raise ValueError("Maintenance already open on this target")
-        prior = q.one("SELECT hold FROM nodes WHERE name=?", target)[0] if target else q.hold()
-        info = host_info(q, target)
-        problem = check_host(q, target, info)
-        if problem:
-            raise ValueError(problem)
-        local = [] if target else [r[0] for r in q.sql(
-            "SELECT node FROM worker_reports WHERE boot=? ORDER BY node", (info["boot"],))]
-        ticket = q.sql("""INSERT INTO maintenance(target,reason,prior_hold,old_boot,target_version,
-                       phase,opened,local_nodes) VALUES(?,?,?,?,?,'DRAINING',?,?)""",
-                       (target, reason, prior, info["boot"], target_version,
-                        time.time(), json.dumps(local))).lastrowid
-        write_hold(q, target, barrier(ticket))
-        q.event("MAINTENANCE_START", json.dumps([ticket, target or "coordinator", reason]))
-        return status(q, get_ticket(q, ticket))
+        return open_ticket(q, target, reason, target_version)
+
+
+def open_ticket(q, target, reason, target_version=None):
+    """Caller holds a write transaction through the admission change."""
+    fleet.guard(q, target)
+    if active(q, target):
+        raise ValueError("Maintenance already open on this target")
+    prior = q.one("SELECT hold FROM nodes WHERE name=?", target)[0] if target else q.hold()
+    info = host_info(q, target)
+    problem = check_host(q, target, info)
+    if problem:
+        raise ValueError(problem)
+    local = [] if target else [r[0] for r in q.sql(
+        "SELECT node FROM worker_reports WHERE boot=? ORDER BY node", (info["boot"],))]
+    ticket = q.sql("""INSERT INTO maintenance(target,reason,prior_hold,old_boot,target_version,
+                   phase,opened,local_nodes) VALUES(?,?,?,?,?,'DRAINING',?,?)""",
+                   (target, reason, prior, info["boot"], target_version,
+                    time.time(), json.dumps(local))).lastrowid
+    write_hold(q, target, barrier(ticket))
+    q.event("MAINTENANCE_START", json.dumps([ticket, target or "coordinator", reason]))
+    return status(q, get_ticket(q, ticket))
 
 
 def transition(q, ticket, phase, detail=""):
@@ -277,5 +283,6 @@ def close(q, ticket, *, abort_reason=None, checked=False, confirmed_update=False
             hold = item["prior_hold"] or f"Review aborted maintenance #{ticket}"
             transition(q, ticket, "ABORTED", abort_reason)
         q.sql("UPDATE maintenance SET closed=? WHERE id=?", (time.time(), ticket))
+        q.sql("UPDATE update_plans SET enabled=0 WHERE ticket=?", (ticket,))
         write_hold(q, target, hold)
         return dict(id=ticket, restored_hold=hold, aborted=abort_reason is not None)
