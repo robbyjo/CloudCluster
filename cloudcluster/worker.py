@@ -1,6 +1,7 @@
 """Worker pulls work over a reusable SSH session. Job processes never depend on it."""
 import json
 import os
+import random
 import re
 import secrets
 import shutil
@@ -9,9 +10,12 @@ import sys
 import time
 from pathlib import Path
 
-from .queue import encode
-from .runner import _publish
+from . import maintenance, update
+from .queue import digest, encode
+from .runner import _publish, _sync_dir
 from .transfer import CHUNK, validate
+
+ITEM_ERRORS = (ValueError, OSError, EOFError, KeyError, TypeError, OverflowError, RecursionError)
 
 
 def command(root, coordinator=None):
@@ -103,10 +107,12 @@ def scope_prefix():
 
 
 class Worker:
-    def __init__(self, spool, node, cmd, *, systemd_scope=False):
+    def __init__(self, spool, node, cmd, *, systemd_scope=False, maintenance_hook=None):
+        self.maintenance_hook = update.check_hook(maintenance_hook) if maintenance_hook else None
         self.scope = scope_prefix() if systemd_scope else []
         self.spool = Path(spool).resolve()
         self.spool.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _sync_dir(self.spool.parent)
         self.lock = (self.spool / "worker.lock").open("a+b")
         try:
             if os.name == "posix":
@@ -122,6 +128,9 @@ class Worker:
             data = json.loads(identity.read_bytes())
             if data["node"] != node:
                 raise ValueError("Spool already belongs to a different node")
+            self.outbox = self.spool / "pending-returns"
+            self.outbox.mkdir(mode=0o700, exist_ok=True)
+            _sync_dir(self.spool)
             self.channel = Channel(cmd, node, data["id"])
         except BaseException:
             self.lock.close()
@@ -134,6 +143,7 @@ class Worker:
 
     def start(self, directory, item):
         directory.mkdir(mode=0o700, exist_ok=True)
+        _sync_dir(self.spool)
         path = directory / "request.json"
         if not path.exists():
             _publish(path, item["request"])
@@ -151,10 +161,75 @@ class Worker:
             )
         self.children.append(child)
 
+    def pending_returns(self):
+        """Count transfers without a durable, matching coordinator acknowledgment."""
+        return sum(1 for path in self.outbox.iterdir() if path.suffix == ".json")
+
+    def _deliver(self, directory, item=None):
+        """An inactive attempt may recover an acknowledgment, never send new results."""
+        token = directory.name
+        pending = self.outbox / (token + ".json")
+        ack = directory / "ack.json"
+        receipt = directory / "receipt.json"
+        result = json.loads(receipt.read_bytes())
+        if (not isinstance(result, dict) or not isinstance(result.get("files"), dict)
+                or result.get("token") != token):
+            raise ValueError("Malformed or mismatched local receipt")
+        key = dict(node=self.channel.node, token=token, id=result["id"], attempt=result["attempt"])
+        marker = dict(key, receipt_sha256=digest(result))
+        confirmation = dict(marker, accepted=True)
+        confirmed = False
+        if pending.exists():
+            if json.loads(pending.read_bytes()) != marker:
+                raise ValueError("Receipt changed after transfer began")
+            reply = self.channel.call("ack", token=token)
+            if reply == confirmation:
+                confirmed = True
+            elif reply != dict(key, accepted=False, receipt_sha256=None):
+                raise ValueError("Coordinator acknowledgment does not match local receipt")
+        if not confirmed:
+            if item is None or ack.exists() or item["status"] not in ("RUNNING", "CANCELLING", "UNKNOWN"):
+                raise ValueError("No committed acknowledgment or active return grant. Reconcile this attempt.")
+            spec = json.loads((directory / "request.json").read_bytes())
+            validate(result, dict(job=item["id"], number=item["attempt"], token=token), spec)
+            if not pending.exists():
+                _publish(pending, marker)
+            reply = self.channel.call("return", directory, receipt=result)
+            if not isinstance(reply, dict) or reply.get("accepted") is not True:
+                raise ValueError("Coordinator did not confirm acceptance")
+
+        # If the worker dies here, the outbox survives and the next lookup is idempotent.
+        if digest(json.loads(receipt.read_bytes())) != marker["receipt_sha256"]:
+            raise ValueError("Receipt changed during transfer")
+        if ack.exists():
+            if json.loads(ack.read_bytes()) != confirmation:
+                raise ValueError("Conflicting local acknowledgment")
+            _sync_dir(directory)
+        else:
+            _publish(ack, confirmation)
+        pending.unlink()
+        _sync_dir(self.outbox)
+
+    def apply_update(self, ticket, boot):
+        if not self.maintenance_hook or self.pending_returns() or self.children:
+            return
+        if not self.channel.call("update_claim", ticket=ticket, boot=boot):
+            return
+        try:
+            code = update.execute(self.maintenance_hook, self.spool / "maintenance", ticket)
+        except (OSError, ValueError):
+            self.channel.call("update_result", ticket=ticket, code=125)
+            raise
+        self.channel.call("update_result", ticket=ticket, code=code)
+        if code:
+            raise ValueError(f"Maintenance hook exited {code}. Target remains drained.")
+
     def step(self):
         self.children = [p for p in self.children if p.poll() is None]
         free = shutil.disk_usage(self.spool).free // 1048576
-        jobs = self.channel.call("poll", free_mb=free)["jobs"]
+        report = maintenance.heartbeat(self.pending_returns(), self.maintenance_hook)
+        response = self.channel.call("poll", free_mb=free, report=report)
+        jobs = response["jobs"]
         errors = []
         # Signal every live cancellation before a slow return can block the channel.
         for item in jobs:
@@ -170,43 +245,61 @@ class Worker:
                 except OSError as exc:
                     errors.append(f"job {item['id']} cancellation: {exc}")
 
+        # Committed jobs disappear from polls even if the SSH reply was lost.
+        active = {item["token"] for item in jobs}
+        for path in list(self.outbox.iterdir()):
+            if path.suffix != ".json" or path.stem in active:
+                continue
+            try:
+                if not re.fullmatch("[a-f0-9]{48}", path.stem):
+                    raise ValueError("Invalid pending return marker")
+                self._deliver(self.spool / path.stem)
+            except ITEM_ERRORS as exc:
+                errors.append(f"pending return {path.stem}: {exc}")
+
         for item in jobs:
             token = item["token"]
             directory = self.spool / token
             receipt = directory / "receipt.json"
             try:
-                if receipt.exists():
-                    result = json.loads(receipt.read_bytes())
-                    if (not isinstance(result, dict) or not isinstance(result.get("files"), dict)
-                            or any(result.get(k) != item[k] for k in ("token", "id", "attempt"))):
-                        raise ValueError("Malformed or mismatched local receipt")
-                    spec = json.loads((directory / "request.json").read_bytes())
-                    validate(result, dict(job=item["id"], number=item["attempt"], token=token), spec)
-                    self.channel.call("return", directory, receipt=result)
+                if receipt.exists() or (self.outbox / (token + ".json")).exists():
+                    self._deliver(directory, item)
                 elif "request" in item:
                     self.start(directory, item)
                 elif item["status"] in ("RUNNING", "CANCELLING") and time.time() - item["updated"] > 30:
                     if not alive(directory) and not receipt.exists():
                         self.channel.call("unknown", token=token)
-            except (ValueError, OSError, EOFError, KeyError, TypeError, OverflowError, RecursionError) as exc:
+            except ITEM_ERRORS as exc:
                 errors.append(f"job {item['id']}: {exc}")
         if errors:
             # Report partial failures to one-shot callers after handling healthy jobs.
             raise ValueError(" | ".join(errors))
-        return len(jobs)
+        if response.get("update_ticket"):
+            self.apply_update(response["update_ticket"], report["boot"])
+        # Send a final heartbeat after resolving a lost acknowledgment, even
+        # when the committed job no longer appears in the coordinator's poll.
+        return len(jobs) or report["pending"]
 
     def run(self, interval, once=False, until_idle=False):
         if not 0.1 <= interval <= 120:
             raise ValueError("Interval must be between 0.1 and 120 seconds")
+        retry = max(5, interval)
         while True:
             try:
                 count = self.step()
+                retry = max(5, interval)
                 if once or (until_idle and not count):
                     return
             except (OSError, EOFError, ValueError) as exc:
                 if once or until_idle:
                     raise
-                print(f"Worker will retry: {exc}", file=sys.stderr, flush=True)
-                time.sleep(max(5, interval))
+                if self.channel.proc is None:
+                    delay = random.uniform(0.75 * retry, retry)
+                    retry = min(120, retry * 2)
+                else:
+                    # Local receipt errors should not delay healthy jobs and cancellations.
+                    delay = retry = max(5, interval)
+                print(f"Worker will retry in {delay:.1f}s: {exc}", file=sys.stderr, flush=True)
+                time.sleep(delay)
                 continue
             time.sleep(interval)

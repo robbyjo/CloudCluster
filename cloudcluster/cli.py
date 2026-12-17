@@ -9,7 +9,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from . import __version__, irqtl, spec, transfer, worker
+from . import __version__, irqtl, maintenance, spec, transfer, update, worker
 from .queue import Queue, ACTIVE, FAILURE_LIMIT, STALE_SECONDS
 
 DEFAULT = Path.home() / ".local/state/cloudcluster"
@@ -77,10 +77,37 @@ def arguments(argv):
     q.add_argument("--spool", type=Path)
     q.add_argument("--systemd-scope", action="store_true",
                    help="Isolate each attempt in its own user systemd scope on Linux")
+    q.add_argument("--maintenance-hook", type=Path,
+                   help="Opt in to authorized update and reboot tickets using this local executable")
     q.add_argument("--interval", type=float, default=10)
     mode = q.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true")
     mode.add_argument("--until-idle", action="store_true")
+    m = sub.add_parser("maintenance", help="Coordinate rolling software updates and reboots")
+    actions = m.add_subparsers(dest="action", required=True)
+    q = actions.add_parser("start", help="Hold new grants immediately and return a ticket")
+    target = q.add_mutually_exclusive_group(required=True)
+    target.add_argument("--node", type=spec._label)
+    target.add_argument("--coordinator", action="store_true")
+    q.add_argument("--reason", required=True)
+    q.add_argument("--target-version", help="Require this CloudCluster version after reboot")
+    q = actions.add_parser("status", help="Snapshot readiness without waiting")
+    q.add_argument("ticket", type=int, nargs="?")
+    q = actions.add_parser("apply", allow_abbrev=False, help="Authorize an update and reboot on the selected target")
+    q.add_argument("ticket", type=int)
+    mode = q.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--external", action="store_true", help="Operator performs the update and reboot")
+    mode.add_argument("--execute", action="store_true", help="Run the target's local maintenance hook")
+    q.add_argument("--hook", type=Path, help="Absolute local coordinator hook, never sent to another host")
+    q = actions.add_parser("finish", allow_abbrev=False, help="Restore the prior hold after boot and health checks")
+    q.add_argument("ticket", type=int)
+    q.add_argument("--health-checked", action="store_true", required=True)
+    q.add_argument("--confirm-update", action="store_true",
+                   help="Confirm independent verification when a hook reply was lost during reboot")
+    q = actions.add_parser("abort", allow_abbrev=False, help="Retire an interrupted ticket and stay drained")
+    q.add_argument("ticket", type=int)
+    q.add_argument("--reason", required=True)
+    q.add_argument("--confirm-stopped", action="store_true", required=True)
     q = sub.add_parser("irqtl", help="Read existing aggregate project monitors only")
     q.add_argument("--root", type=Path, default=irqtl.DEFAULT_ROOT)
     sub.add_parser("_rpc", help="Internal worker channel over standard input")
@@ -100,8 +127,9 @@ def nodes(q):
         age = None if seen is None else int(time.time() - seen)
         health = "NEVER" if age is None else "STALE" if age > STALE_SECONDS or age < -5 else "ONLINE"
         resources, devices, slots = q.remaining(row["name"], cfg, row["free_mb"] or 0)
-        hold = q.hold() or row["hold"]
-        items.append(dict(node=row["name"], health=health, age_seconds=age, hold=row["hold"],
+        node_hold = row["hold"] or maintenance.shared_hold(q, row["name"])
+        hold = q.hold() or node_hold
+        items.append(dict(node=row["name"], health=health, age_seconds=age, hold=node_hold,
                           cluster_hold=q.hold(), configured=cfg, observed_free_mb=row["free_mb"],
                           remaining=dict(resources, gpu_ids=devices, slots=slots),
                           active=cfg["slots"]-slots, admitting=not hold and health == "ONLINE"
@@ -172,6 +200,35 @@ def show(q, job):
     return row
 
 
+def maintain(q, a):
+    if a.action == "start":
+        return maintenance.start(q, a.node or maintenance.COORDINATOR, a.reason, a.target_version)
+    if a.action == "status":
+        with q.transaction():
+            if a.ticket is None:
+                return maintenance.windows(q)
+            return maintenance.status(q, maintenance.get_ticket(q, a.ticket))
+    if a.action == "finish":
+        return maintenance.close(q, a.ticket, checked=a.health_checked, confirmed_update=a.confirm_update)
+    if a.action == "abort":
+        return maintenance.close(q, a.ticket, abort_reason=a.reason, checked=a.confirm_stopped)
+    if a.hook:
+        update.check_hook(a.hook)
+    status = maintenance.arm(q, a.ticket, external=a.external, hook=a.hook)
+    if status["phase"] != "EXECUTING":
+        return status
+    # The grant is durable before execution. Do not hold the SQLite writer lock.
+    try:
+        code = update.execute(a.hook, q.root / "maintenance", a.ticket)
+    except (ValueError, OSError):
+        maintenance.result(q, maintenance.COORDINATOR, None, a.ticket, 125)
+        raise
+    result = maintenance.result(q, maintenance.COORDINATOR, None, a.ticket, code)
+    if code:
+        raise ValueError(f"Maintenance hook exited {code}. Target remains drained.")
+    return result
+
+
 def operate(q, a):
     match a.command:
         case "init":
@@ -208,10 +265,13 @@ def operate(q, a):
             return [dict(r) for r in q.sql("SELECT * FROM events ORDER BY seq DESC LIMIT ?", (a.limit,))]
         case "nodes":
             return nodes(q)
+        case "maintenance":
+            return maintain(q, a)
         case "status":
             counts = dict(q.sql("SELECT status,count(*) FROM jobs GROUP BY status"))
             holds = [dict(r) for r in q.sql("SELECT * FROM failures WHERE streak>=?", (FAILURE_LIMIT,))]
-            return dict(hold=q.hold(), tasks=counts, nodes=nodes(q), failure_holds=holds)
+            return dict(hold=q.hold(), tasks=counts, nodes=nodes(q), failure_holds=holds,
+                        maintenance=maintenance.windows(q))
         case "logs" | "verify":
             number = a.attempt if a.attempt is not None else q.one("SELECT attempt FROM jobs WHERE id=?", a.job)[0]
             r = q.one("SELECT receipt FROM attempts WHERE job=? AND number=?", a.job, number)
@@ -232,7 +292,8 @@ def run(a):
     if a.command == "worker":
         spool = a.spool or a.state / "workers" / a.node
         cmd = worker.command(a.state, a.coordinator)
-        with closing(worker.Worker(spool, a.node, cmd, systemd_scope=a.systemd_scope)) as w:
+        with closing(worker.Worker(spool, a.node, cmd, systemd_scope=a.systemd_scope,
+                                   maintenance_hook=a.maintenance_hook)) as w:
             w.run(a.interval, a.once, a.until_idle)
         return
     with closing(Queue(a.state, create=a.command == "init")) as q:

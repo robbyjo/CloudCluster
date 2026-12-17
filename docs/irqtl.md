@@ -75,6 +75,8 @@ reuse working directories or resubmit an analysis because a monitor is stale.
 
 ## Coordinating an upgrade
 
+CloudCluster [maintenance tickets](maintenance.md) govern enrolled workers only. The irQTL dispatchers must independently preserve ownership of in-flight jobs, verify returned results and authorize any change to their holds. A CloudCluster ticket cannot establish readiness to reboot a shared machine.
+
 Wait for the maintenance owner to confirm reboot and scheduler recovery and provide
 a validation window. Verify the CloudCluster hold and reconcile any outstanding
 work before updating. The pinned Windows client can then run

@@ -7,7 +7,8 @@ import re
 import shutil
 from contextlib import contextmanager, nullcontext
 
-from .queue import encode
+from . import maintenance
+from .queue import digest, encode
 
 CHUNK = 1024 * 1024
 
@@ -185,11 +186,22 @@ def serve(queue, source, sink):
         who = (data["node"], data["identity"])
         match data["op"]:
             case "poll":
-                result = queue.poll(*who, data["free_mb"])
+                result = queue.poll(*who, data["free_mb"], data.get("report"))
+            case "update_claim":
+                result = maintenance.claim(queue, *who, data["ticket"], data["boot"])
+            case "update_result" if data["node"]:
+                result = maintenance.result(queue, *who, data["ticket"], data["code"])
             case "begin":
                 result = queue.begin(*who, data["token"])
             case "unknown":
                 result = queue.unknown(*who, data["token"])
+            case "ack":
+                # A retry can already have replaced the job's current attempt.
+                attempt = lookup(queue, *who, data["token"])
+                receipt = attempt["receipt"]
+                result = dict(node=attempt["node"], token=attempt["token"], id=attempt["job"],
+                              attempt=attempt["number"], accepted=receipt is not None,
+                              receipt_sha256=digest(json.loads(receipt)) if receipt is not None else None)
             case "return":
                 result = accept(queue, *who, data["receipt"], source)
             case _:

@@ -12,6 +12,8 @@ Use `ccq explain ID` for placement constraints and `ccq events --limit 100` for 
 
 ## Restart and delivery
 
+For planned software updates and reboots, use the [maintenance workflow](maintenance.md). It can hold one worker or let the coordinator restart while independent remote jobs finish. The coordinator handles incoming requests and never needs a loop that checks for results.
+
 When using the example worker service, keep `--systemd-scope` enabled. Each attempt runs in a [separate user scope](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html) so restarting the polling service leaves started runners independent. The worker checks scope creation before polling. A user manager that exits on logout can end every user scope. Check session persistence on the selected worker and drain before any planned stop. A worker VM reboot can interrupt local jobs even when the coordinator is healthy.
 
 To test this configuration on an available Linux host, run `CCQ_TEST_SYSTEMD=1 python3 -B -m unittest discover -s tests -p test_worker_restart.py -v`. It creates temporary scopes and terminates only its own disposable polling processes. It checks the live runner's control group, starts a new poller and verifies a single result.
@@ -23,7 +25,7 @@ To test this configuration on an available Linux host, run `CCQ_TEST_SYSTEMD=1 p
 | Start | Immutable worker request, one committed launch grant, exclusive start marker with process identity | The worker never repeats a committed start. A missing start or vanished runner becomes UNKNOWN after a grace period on a connected Linux worker. |
 | Run | Private working directory, stdout and stderr on the worker | SSH loss does not signal the independent Bash runner. The worker process can be restarted with the same identity and spool. |
 | Collect | Worker receipt with exit status, times, SHA-256 and byte count per file | A worker reconnects and streams the declared results and logs. A broken transfer restarts from byte zero. Linux reclaims that token's abandoned partial directory on replay. |
-| Acknowledge | Atomically published result directory and committed outcome | If interrupted between rename and database commit, replay rechecks the published directory. An identical duplicate returns success once more without a second completion or resource release. |
+| Acknowledge | Committed outcome, worker pending marker and durable local `ack.json` | After a lost reply the worker checks the receipt digest before retransmission. Replay after rename but before commit rechecks the published directory. An identical duplicate cannot trigger a second completion or resource release. |
 
 The coordinator stores results under `results/JOB/ATTEMPT/`. Each accepted success includes both logs and all declared files under `work/`. Failed attempts retain logs and the worker keeps partial files. Use `ccq show JOB` to locate previous attempts and `ccq verify JOB --attempt N` to recheck file integrity. Worker spools default to `workers/NODE` under the worker's state directory. Put `--spool` on durable local storage for production. Retain the whole spool including `identity.json` across reconnects. A different identity cannot take over a node. Do not clone a bound spool.
 

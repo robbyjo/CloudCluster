@@ -1,10 +1,16 @@
-# CloudCluster 0.1
+# CloudCluster 0.2
 
 CloudCluster is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
 
 CloudCluster queues trusted Bash jobs on existing Linux machines. Its coordinator stores jobs, reservations and verified results on one persistent disk. Each worker pulls tasks over SSH and keeps a local copy of its work through coordinator downtime. No coordinator daemon or additional listening port is required.
 
 **Deployment starts drained.** The irQTL adapter observes existing GCP reports. Its output never enrolls machines or gives CloudCluster permission to use capacity. The existing irQTL dispatchers keep their own queues. See [irQTL integration](docs/irqtl.md), [job options](docs/submission.md) and [operations and recovery](docs/operations.md).
+
+## Software updates and reboots
+
+Use `ccq maintenance start --node worker01 --reason "OS update"` for one worker or `ccq maintenance start --coordinator --reason "OS update"` for the coordinator. Each returns a ticket immediately. Check it with `ccq maintenance status`. Starting a ticket holds launches without changing software or rebooting a host.
+
+The coordinator can reboot while independent jobs continue on other machines. Workers retain results locally and deliver them on reconnection. The coordinator never needs to poll for completion. See [maintenance instructions](docs/maintenance.md) for site-managed updates, optional local hooks and postboot checks.
 
 ## Check the GCP installation from Windows
 
@@ -61,4 +67,4 @@ python3 -B -m unittest discover -s tests -v
 python3 -B -m unittest discover -s tests -p test_recovery.py -v
 ```
 
-The recovery test uses a disposable database and a separate worker spool. It kills two test coordinator processes, first during a running job and again during transfer. It reopens the spool, retries the return, replays the receipt and checks the exact launch, acceptance, resource and checksum counts. No cloud access is needed. Windows with Git Bash can run most tests for development. Linux is the supported deployment platform.
+The recovery test uses a disposable database and a separate worker spool. It grants coordinator maintenance while a remote job runs, simulates changed Linux boot identities and kills two test coordinator processes, first during execution and again during transfer. It reopens the spool and checks the launch, acknowledgment, acceptance, resource and checksum counts. Package and reboot commands are mocked. No cloud access is needed. Windows with Git Bash can run most tests for development. Linux is the supported deployment platform.

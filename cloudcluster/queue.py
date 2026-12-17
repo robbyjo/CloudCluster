@@ -8,6 +8,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import maintenance
+
 ACTIVE = ("ASSIGNED", "RUNNING", "CANCELLING", "UNKNOWN")
 FINAL = ("SUCCEEDED", "FAILED", "TIMEOUT", "CANCELLED", "BLOCKED", "LOST")
 STALE_SECONDS = 180
@@ -54,6 +56,8 @@ def digest(value):
 
 
 class Queue:
+    stale_seconds = STALE_SECONDS
+
     def __init__(self, root, *, create=False):
         self.root = Path(root).expanduser().resolve()
         path = self.root / "queue.db"
@@ -69,6 +73,9 @@ class Queue:
         if create:
             self.sql("PRAGMA journal_mode=WAL")
             self.db.executescript(SCHEMA)
+        # Additive upgrade for existing queues, with no rewrite of jobs or receipts.
+        if not self.sql("SELECT 1 FROM sqlite_master WHERE name='one_window'").fetchone():
+            self.db.executescript(maintenance.SCHEMA)
 
     def close(self):
         self.db.close()
@@ -110,6 +117,8 @@ class Queue:
             old = self.sql("SELECT * FROM nodes WHERE name=?", (name,)).fetchone()
             if old and old["config"] == encode(config):
                 return
+            if old and maintenance.active(self, name):
+                raise ValueError("Finish or abort maintenance before reconfiguring this node")
             if old and (not old["hold"] or self.active(name)):
                 raise ValueError("Drain node and reconcile all active jobs before reconfiguring")
             self.sql("""INSERT INTO nodes(name,config,hold) VALUES(?,?,'New node')
@@ -118,6 +127,13 @@ class Queue:
 
     def set_hold(self, reason, node=None):
         with self.transaction():
+            window = maintenance.active(self, node or maintenance.COORDINATOR)
+            if window:
+                if not reason:
+                    raise ValueError("Finish or abort maintenance before resuming this scope")
+                self.sql("UPDATE maintenance SET prior_hold=? WHERE id=?", (reason, window["id"]))
+                self.event("DRAIN", (node or "*") + " " + reason)
+                return
             if node:
                 self.one("SELECT name FROM nodes WHERE name=?", node)
                 self.sql("UPDATE nodes SET hold=? WHERE name=?", (reason, node))
@@ -289,7 +305,7 @@ class Queue:
                 if not slots:
                     return
 
-    def poll(self, node, identity, free_mb):
+    def poll(self, node, identity, free_mb, report=None):
         if type(free_mb) is not int or free_mb < 0 or not re.fullmatch("[a-f0-9]{32}", identity):
             raise ValueError("Bad heartbeat")
         with self.transaction():
@@ -298,7 +314,8 @@ class Queue:
                 raise ValueError("Worker identity mismatch. Recover its original spool.")
             self.sql("UPDATE nodes SET identity=?,seen=?,free_mb=? WHERE name=?",
                      (identity, time.time(), free_mb, node))
-            hold = self.hold() or row["hold"]
+            maintenance.record_report(self, node, report)
+            hold = self.hold() or row["hold"] or maintenance.shared_hold(self, node)
             if not hold:
                 self.allocate(node, json.loads(row["config"]), free_mb)
             jobs = []
@@ -309,7 +326,7 @@ class Queue:
                     if not self.paused(node, spec):
                         item["request"] = request(job, spec)
                 jobs.append(item)
-            return dict(hold=hold, jobs=jobs)
+            return dict(hold=hold, jobs=jobs, update_ticket=maintenance.offer(self, node))
 
     def begin(self, node, identity, token):
         """One launch grant per token. A lost acknowledgement requires reconciliation."""
@@ -317,7 +334,8 @@ class Queue:
             machine = self.one("SELECT * FROM nodes WHERE name=? AND identity=?", node, identity)
             row = self.sql("""SELECT j.id,b.spec FROM jobs j JOIN batches b ON j.batch=b.id
                            WHERE token=? AND node=? AND status='ASSIGNED'""", (token, node)).fetchone()
-            if not row or machine["hold"] or self.hold() or self.paused(node, json.loads(row["spec"])):
+            if (not row or machine["hold"] or self.hold() or maintenance.shared_hold(self, node)
+                    or self.paused(node, json.loads(row["spec"]))):
                 return False
             now = time.time()
             # Recheck undelivered assignments after a drain or a disconnected poll.
@@ -326,6 +344,9 @@ class Queue:
                 return False
             self.sql("UPDATE jobs SET status='RUNNING',updated=? WHERE id=?", (now, row["id"]))
             self.sql("UPDATE attempts SET launched=? WHERE token=?", (now, token))
+            self.sql("""INSERT INTO launch_hosts(token,boot,on_coordinator)
+                        SELECT ?,boot,boot=? FROM worker_reports WHERE node=?""",
+                     (token, maintenance.boot_id(), node))
             self.event("RUNNING", node, row["id"])
             return True
 
@@ -350,6 +371,8 @@ class Queue:
     def finish(self, job, spec, receipt):
         """Called inside the transaction that publishes verified result files."""
         now = time.time()
+        # The worker clears this conservative count on its next outbox report.
+        self.sql("UPDATE worker_reports SET pending=pending+1 WHERE node=?", (job["node"],))
         outcome = "CANCELLED" if job["status"] == "CANCELLING" else receipt["status"]
         self.sql("UPDATE attempts SET outcome=?,receipt=?,finished=? WHERE token=?",
                  (outcome, encode(receipt), now, job["token"]))
