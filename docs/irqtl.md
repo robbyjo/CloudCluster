@@ -5,7 +5,8 @@ private copy of the reports with the same directory layout, run
 `ccq irqtl --root /path/to/output`. The default root is
 `/mnt/disks/sdb/irqtl-analysis/output`.
 
-The command reads six files and exits. It does not connect to workers, inspect
+The command reads six regular reports and, for a terminal eQTL claim, two
+additional proof files. It does not connect to workers, inspect
 assignments, run irQTL scripts, change limits or submit work. It reports only
 aggregate numbers, fixed labels, a timestamp and a publisher verification flag.
 Keep the original reports on authorized storage. They may contain more detail
@@ -18,7 +19,8 @@ than this summary.
 | `status` | `ok` means the checked reports passed these consistency checks. `attention` flags a hold, disk pressure or census issue. `unknown` takes precedence for absent, old, invalid or incomplete reports. |
 | `queues` | Active, queued and failed model counts from each dispatcher. A historical failed attempt may have a verified replacement. |
 | `census` | Counts of accepted results, families without candidates, remaining families, unresolved failures and receipt errors. For each assay, accepted + no candidates + remaining must equal target. `publisher_verified` is the V4 observer's assessment. CloudCluster does no scientific validation. |
-| `capacity` | Raw slot balance, reported physical host count, zero caps in the maintenance registry, and independent workspace slots. Multiple lanes on the same host count once for physical host totals. |
+| `capacity` | Physical host count, zero caps in the maintenance registry and workspace slots. A live ledger includes a raw slot balance. A verified release instead reports a static allocation. Multiple lanes on the same host count once for physical host totals. |
+| `sources` | Per-source state and original publisher age in seconds. A verified eQTL handoff marks eQTL as `terminal` and the ledger as `static`. Live inputs retain their normal freshness checks. |
 | `disk` | Publisher's expected and observed host counts, independently counted `distinct_reporters`, volume status counts and the smallest free-space margin above a configured floor, in GiB. The report omits outstanding write commitments. |
 | `alerts` | Fixed diagnostic labels. `census.alerts` refers to the upstream alert count. Inspect the existing irQTL monitor privately for details. |
 
@@ -42,7 +44,7 @@ Incomplete reports return `unknown` with `disk.incomplete`. A report claiming
 full coverage must contain the reported number of distinct physical hosts
 (`disk.reporter_count_mismatch`) and match the fresh ledger's physical roster
 (`disk.reporter_set_mismatch`). Either mismatch returns `unknown`. A missing
-or stale ledger also prevents a healthy assessment. The publisher counts
+ledger or a stale ledger without a verified handoff prevents a healthy assessment. The publisher counts
 devices once per host. Contradictory missing-host records, duplicate device
 identifiers on the same host and unusable reporter labels yield `disk.invalid`.
 
@@ -62,11 +64,48 @@ Each path is relative to the selected output root.
 
 Reports are sampled sequentially, so observations can straddle a change.
 The snapshot uses the publisher's timezone-aware `utc` timestamp. It withholds
-old reports and timestamps more than five seconds ahead. A publisher may stop
-when work ends, in which case the snapshot eventually reports `unknown`.
+old live reports and timestamps more than five seconds ahead. The only
+exception to the maximum ages is the verified terminal pair described below.
 Each input must be a regular file no larger than 4 MiB at its original path.
 Use trusted, stable directories without symlinks. Missing sources have no
 fallback to individual assignments or scientific outputs.
+
+## Verified eQTL handoff
+
+The eQTL progress and shared allocation publishers can stop after the last
+eQTL task finishes. The observer checks the following evidence together,
+even when one or both reports are still within the live freshness window.
+
+* The final progress report covers 35 panels and 53,912 planned families.
+  It shows no active or queued models and no busy workers. A `complete`
+  stage requires zero failed models. For `isolated-failures-review`, every
+  recorded primary failure must have been resolved by independent verification.
+* The fresh completion census must match the primary timestamp, stage and
+  counters, show the primary stopped and confirm complete verified coverage
+  with no unresolved failures or invalid receipts.
+* In the census directory, `eQTL-verified.json` must agree with the census
+  and `eQTL-to-irQTL-handoff.json` must bind the exact certificate bytes
+  through `verified_eQTL_sha256`. The handoff must confirm a native release
+  or preserved lane limits. In the latter case the release's
+  `after_sha256` must also match the ledger bytes. An intent file cannot
+  establish completion.
+* The version 1 ledger must set `eqtl_complete` to true and show zero eQTL
+  activity on every lane, including workspace lanes. The allocation must
+  exclude eQTL-only slots and release the other lanes to irQTL.
+
+When all checks pass, `sources.eQTL.handoff_verified` is true. Both original
+ages continue increasing. The ledger's roster still governs disk coverage
+and maintenance checks. Under `capacity.basis = static_allocation`,
+`allocated_irQTL_slots` sums lane allocations, including any workspace
+lanes. These slots can already be occupied. The observer omits
+`reported_slots_before_caps` because live occupancy is unavailable.
+
+Missing or inconsistent evidence yields `unknown` and a fixed diagnostic
+such as `handoff.missing` or `handoff.unconfirmed`. Stale report alerts
+remain visible if the exception fails. The irQTL progress, disk and
+census publishers must keep reporting. Their health checks remain active.
+The observer checks agreement among reports. It does not reread scientific
+outputs or authorize any scheduling action.
 
 The adapter targets the December 2026 conditional trans deployment. It is
 independent of CloudCluster admission controls. Keep the existing dispatchers

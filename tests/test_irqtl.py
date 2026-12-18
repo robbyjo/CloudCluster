@@ -1,3 +1,4 @@
+import hashlib
 import json
 import tempfile
 import unittest
@@ -53,6 +54,184 @@ class ObserverTest(unittest.TestCase):
         report = irqtl.observe(self.root)
         self.assertNotIn(self.secret, json.dumps(report, allow_nan=False))
         return report
+
+    def terminal(self, *, native=True, age=20000):
+        def when(seconds):
+            return (self.now - timedelta(seconds=age - seconds)).isoformat()
+
+        failed = 0 if native else 1
+        stage = "complete" if native else "isolated-failures-review"
+        self.reports["eQTL"].update(
+            utc=when(0), stage=stage, full_gene_target=53912, complete_panels=35,
+            verified_models=53912 - failed, no_candidate_traits=0, active_models=0,
+            queued_models=0, failed_models=failed, worker_hosts={self.secret: 0})
+        ledger = self.reports["ledger"]
+        ledger.update(utc=when(1), version=1, eqtl_complete=True)
+        for name, lane in ledger["hosts"].items():
+            only = name.endswith("::cuda")
+            lane.update(eQTL_active=0, eQTL_only=only, ir_available=0 if only else lane["total_slots"])
+        self.reports["census"]["assays"]["eQTL"].update(
+            target=53912, accepted=53912, remaining=0, no_candidates=0, fully_verified=True,
+            primary_stage=stage, primary_active=0, primary_queued=0, primary_live=False,
+            primary_reported_failed=failed, primary_reported_verified=53912 - failed,
+            compute_drained=True, all_expected_receipts=True, primary_utc=when(0),
+            drain_evidence="primary-terminal")
+        for name in ("eQTL", "ledger", "census"):
+            self.write(name)
+        self.cert = dict(utc=when(2), assay="eQTL", verified=True, all_families_fully_checked=True,
+                         planned=53912, accepted=53912, no_candidates=0, drain_evidence="primary-terminal",
+                         membership_source_sha256="a"*64, all_result_and_audit_sha256="b"*64)
+        self.handoff = dict(utc=when(3), note=self.secret)
+        if native:
+            self.handoff["existing_native_handoff"] = True
+        else:
+            self.handoff.update(all_lane_limits_preserved=True, before_sha256="c"*64,
+                                after_sha256=hashlib.sha256(self.path("ledger").read_bytes()).hexdigest())
+        self.seal()
+
+    def seal(self):
+        payload = json.dumps(self.cert, indent=2).encode() + b"\n"
+        (self.root / irqtl._CERTIFICATE).write_bytes(payload)
+        self.handoff["verified_eQTL_sha256"] = hashlib.sha256(payload).hexdigest()
+        (self.root / irqtl._HANDOFF).write_text(json.dumps(self.handoff))
+
+    def test_terminal_progress_and_static_allocation_preserve_ages(self):
+        for native, age in ((True, 20000), (False, 20000), (True, 45), (True, 181)):
+            with self.subTest(native=native, age=age):
+                self.terminal(native=native, age=age)
+                report = self.observe()
+                self.assertEqual((report["status"], report["alerts"]), ("ok", []))
+                self.assertEqual(report["sources"]["eQTL"]["state"], "terminal")
+                self.assertEqual(report["sources"]["ledger"]["state"], "static")
+                self.assertGreaterEqual(report["sources"]["eQTL"]["age_seconds"], age)
+                self.assertGreaterEqual(report["sources"]["ledger"]["age_seconds"], age-1)
+                self.assertEqual(report["sources"]["irQTL"]["state"], "fresh")
+                self.assertEqual(report["capacity"]["basis"], "static_allocation")
+                self.assertEqual(report["capacity"]["allocated_irQTL_slots"], 8)
+                self.assertNotIn("reported_slots_before_caps", report["capacity"])
+                self.assertNotIn(self.handoff["verified_eQTL_sha256"], json.dumps(report))
+                self.assertNotIn("a"*64, json.dumps(report))
+
+    def test_terminal_proof_never_excuses_stale_live_inputs(self):
+        for name in ("irQTL", "disk", "census"):
+            with self.subTest(name=name):
+                self.terminal()
+                self.reports[name]["utc"] = (self.now-timedelta(hours=2)).isoformat()
+                self.write(name)
+                report = self.observe()
+                self.assertEqual(report["status"], "unknown")
+                self.assertIn(name + ".stale", report["alerts"])
+                if name == "census":
+                    self.assertIn("eQTL.stale", report["alerts"])
+                    self.assertIn("ledger.stale", report["alerts"])
+                else:
+                    self.assertEqual(report["alerts"], [name + ".stale"])
+                self.reports[name]["utc"] = self.now.isoformat()
+                self.write(name)
+
+    def assert_unconfirmed(self, alert="handoff.unconfirmed"):
+        report = self.observe()
+        self.assertEqual(report["status"], "unknown")
+        self.assertIn(alert, report["alerts"])
+        self.assertNotIn("eQTL", report["queues"])
+        self.assertFalse(report["capacity"])
+        self.assertNotIn("handoff_verified", report["sources"]["eQTL"])
+        for name in ("eQTL", "ledger"):
+            if report["sources"][name]["state"] == "stale":
+                self.assertIn(name + ".stale", report["alerts"])
+
+    def test_missing_tampered_and_malformed_proof_never_unlocks_static_ledger(self):
+        for path in (irqtl._CERTIFICATE, irqtl._HANDOFF):
+            for replacement in (None, b"{}", b'{"utc":0,"utc":1}', b" " * irqtl._MAX_BYTES + b"{}"):
+                with self.subTest(path=path, size=len(replacement or b"")):
+                    self.terminal()
+                    if replacement is None:
+                        (self.root / path).unlink()
+                        self.assert_unconfirmed("handoff.missing")
+                    else:
+                        (self.root / path).write_bytes(replacement)
+                        self.assert_unconfirmed()
+        self.terminal()
+        with (self.root / irqtl._CERTIFICATE).open("ab") as stream:
+            stream.write(b" ")
+        self.assert_unconfirmed()
+        self.terminal(native=False)
+        with self.path("ledger").open("ab") as stream:
+            stream.write(b" ")
+        self.assert_unconfirmed()
+
+    def test_hash_alone_cannot_vouch_for_inconsistent_terminal_metadata(self):
+        for key, value in (("verified", 1), ("all_families_fully_checked", False),
+                           ("assay", "irQTL"), ("accepted", 53911), ("no_candidates", True),
+                           ("planned", 53911), ("drain_evidence", "unconfirmed"),
+                           ("membership_source_sha256", None), ("utc", self.now.isoformat())):
+            with self.subTest(field=key):
+                self.terminal()
+                self.cert[key] = value
+                self.seal()
+                self.assert_unconfirmed()
+        for key, value in (("existing_native_handoff", 1), ("all_lane_limits_preserved", True),
+                           ("after_sha256", "f"*64), ("utc", "2026-01-01"),
+                           ("utc", (self.now + timedelta(minutes=2)).isoformat())):
+            with self.subTest(field=key):
+                self.terminal()
+                self.handoff[key] = value
+                self.seal()
+                self.assert_unconfirmed()
+
+    def test_live_activity_mismatch_or_unreleased_lane_blocks_handoff(self):
+        cases = {
+            "eQTL": [("stage", "executing"), ("active_models", 1), ("failed_models", 1),
+                     ("queued_models", 1), ("worker_hosts", {self.secret: 1}),
+                     ("complete_panels", 34), ("verified_models", 0), ("full_gene_target", 53911)],
+            "ledger": [("version", True), ("eqtl_complete", 1), ("eqtl_complete", False)],
+            "census": [("fully_verified", False), ("primary_live", True), ("primary_active", 1),
+                       ("primary_utc", self.now.isoformat()), ("primary_stage", "executing"),
+                       ("compute_drained", False), ("all_expected_receipts", False),
+                       ("invalid_receipts", {self.secret: 1}), ("unresolved_failures", 1)],
+        }
+        for name, fields in cases.items():
+            for key, value in fields:
+                with self.subTest(name=name, key=key):
+                    self.terminal()
+                    row = self.reports[name]
+                    if name == "census":
+                        row = row["assays"]["eQTL"]
+                    row[key] = value
+                    self.write(name)
+                    self.assert_unconfirmed()
+        for lane, key, value in (("workspace-for-other", "eQTL_active", 1),
+                                 (self.secret, "ir_available", 5),
+                                 (self.secret + "::cuda", "ir_available", 3),
+                                 ("other", "eQTL_only", 0)):
+            with self.subTest(field=key):
+                self.terminal()
+                self.reports["ledger"]["hosts"][lane][key] = value
+                self.write("ledger")
+                self.assert_unconfirmed()
+
+    def test_terminal_allocation_keeps_roster_and_maintenance_checks(self):
+        self.terminal()
+        self.reports["disk"]["filesystems"][1]["host"] = "replacement"
+        self.reports["maintenance"]["max_combined_native_models"][self.secret] = 0
+        self.write("disk")
+        self.write("maintenance")
+        report = self.observe()
+        self.assertEqual(report["status"], "unknown")
+        self.assertCountEqual(report["alerts"], ["disk.reporter_set_mismatch", "maintenance.partial_zero"])
+
+    def test_unconfirmed_fresh_terminal_claim_and_stale_active_queue(self):
+        self.reports["eQTL"]["utc"] = (self.now-timedelta(hours=5)).isoformat()
+        self.write("eQTL")
+        self.assertEqual(self.observe()["alerts"], ["eQTL.stale"])
+        self.terminal(age=20)
+        (self.root / irqtl._HANDOFF).unlink()
+        self.assert_unconfirmed("handoff.missing")
+        self.terminal()
+        self.reports["ledger"]["utc"] = (self.now+timedelta(hours=1)).isoformat()
+        self.write("ledger")
+        self.assertIn("ledger.future", self.observe()["alerts"])
+        self.assert_unconfirmed()
 
     def test_clean_read_leaves_inputs_unchanged(self):
         def snapshot():

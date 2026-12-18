@@ -1,4 +1,4 @@
-# CloudCluster 0.5
+# CloudCluster 0.5.1
 
 CloudCluster is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
 

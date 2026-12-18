@@ -1,20 +1,26 @@
 """Read a fixed set of aggregate irQTL reports without joining either scheduler."""
+import hashlib
 import json
 import math
+import re
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_ROOT = Path("/mnt/disks/sdb/irqtl-analysis/output")
 _META = Path("20261208T174159Z_gcp-capacity-review/metadata")
+_COMPLETION = Path("20261210T145850Z_conditional-trans-retry/artifacts/conditional-trans-completion")
+_CERTIFICATE = _COMPLETION / "eQTL-verified.json"
+_HANDOFF = _COMPLETION / "eQTL-to-irQTL-handoff.json"
+_TERMINAL = ("complete", "isolated-failures-review")
+_INVALID = (OSError, RuntimeError, KeyError, AttributeError, TypeError, ValueError, OverflowError)
 _ASSAYS = ("eQTL", "irQTL")
 _PATHS = {
     "eQTL": _META / "trans-eqtl-production-progress.json",
     "irQTL": _META / "trans-ir-full-production-progress.json",
     "ledger": _META / "trans-shared-capacity.json",
     "maintenance": _META / "trans-secondary-cuda-hosts.json",
-    "census": Path("20261210T145850Z_conditional-trans-retry/artifacts/"
-                   "conditional-trans-completion/latest.json"),
+    "census": _COMPLETION / "latest.json",
     "disk": Path("20261209T183610Z_conditional-trans-disk-watch/metadata/disk-latest.json"),
 }
 _MAX_AGE = {"eQTL": 180, "irQTL": 180, "ledger": 180, "census": 405, "disk": 135}
@@ -46,7 +52,11 @@ def _read(path):
     _require(len(payload) <= _MAX_BYTES)
     data = json.loads(payload, object_pairs_hook=_unique)
     _require(isinstance(data, dict))
-    return data
+    return data, payload
+
+
+def _stamp(data):
+    return datetime.fromisoformat(data["utc"].replace("Z", "+00:00"))
 
 
 def _queue(data):
@@ -139,20 +149,84 @@ def _maintenance(data):
     return {host for host, cap in caps.items() if _count(cap) == 0}
 
 
+def _terminal_pair(root, now, documents, census):
+    """Verify the December eQTL publisher's terminal contract, never infer it from age."""
+    progress, _ = documents["eQTL"]
+    ledger, raw_ledger = documents["ledger"]
+    current, _ = documents["census"]
+    row = current["assays"]["eQTL"]
+    totals = census["assays"]["eQTL"]
+    queue = _queue(progress)
+    failed = queue["failed_models"]
+    _require(progress["stage"] == ("isolated-failures-review" if failed else "complete"))
+    _require(not queue["active_models"] and not queue["queued_models"])
+    workers = progress["worker_hosts"]
+    _require(isinstance(workers, dict) and not any(_count(n) for n in workers.values()))
+    _require(_count(progress["complete_panels"]) == 35)
+    _require(_count(progress["full_gene_target"]) == totals["target"] == 53912)
+    _require(_count(progress["verified_models"]) + failed == totals["accepted"])
+    _require(_count(progress["no_candidate_traits"]) == totals["no_candidates"])
+
+    # A superseded primary failure is allowed only when the independent
+    # census verifies full coverage with no outstanding failures or errors.
+    _require(totals["publisher_verified"] and row["all_expected_receipts"] is True
+             and row["compute_drained"] is True and row["primary_live"] is False)
+    _require(row["primary_utc"] == progress["utc"] and row["primary_stage"] == progress["stage"])
+    for counter in ("active", "queued", "reported_failed", "reported_verified"):
+        field = counter.removeprefix("reported_") + "_models"
+        _require(_count(row["primary_" + counter]) == progress[field])
+
+    cert, raw_cert = _read(root / _CERTIFICATE)
+    release, _ = _read(root / _HANDOFF)
+    _require(cert["assay"] == "eQTL" and cert["verified"] is True
+             and cert["all_families_fully_checked"] is True
+             and cert["drain_evidence"] == row["drain_evidence"] == "primary-terminal")
+    _require(_count(cert["planned"]) == totals["target"])
+    for key in ("accepted", "no_candidates"):
+        _require(_count(cert[key]) == totals[key])
+    for key in ("membership_source_sha256", "all_result_and_audit_sha256"):
+        _require(re.fullmatch("[a-f0-9]{64}", cert[key]))
+    _require(release["verified_eQTL_sha256"] == hashlib.sha256(raw_cert).hexdigest())
+    _require(_stamp(progress) <= _stamp(cert) <= _stamp(current))
+    _require(_stamp(progress) <= _stamp(ledger) <= _stamp(release))
+    _require(_stamp(cert) <= _stamp(release) and (now - _stamp(release)).total_seconds() >= -5)
+    if "existing_native_handoff" in release:
+        _require(release["existing_native_handoff"] is True
+                 and not {"all_lane_limits_preserved", "before_sha256", "after_sha256"}.intersection(release))
+    else:
+        _require(release["all_lane_limits_preserved"] is True
+                 and re.fullmatch("[a-f0-9]{64}", release["before_sha256"])
+                 and release["after_sha256"] == hashlib.sha256(raw_ledger).hexdigest()
+                 and release["before_sha256"] != release["after_sha256"])
+
+    _require(_count(ledger["version"]) == 1 and ledger["eqtl_complete"] is True)
+    hosts, capacity = _ledger(ledger)
+    allocated = 0
+    for lane in ledger["hosts"].values():
+        _require(type(lane["eQTL_only"]) is bool and lane["eQTL_active"] == 0)
+        slots = _count(lane["ir_available"])
+        _require(slots == (0 if lane["eQTL_only"] else lane["total_slots"]))
+        allocated += slots
+    del capacity["reported_slots_before_caps"]
+    capacity.update(basis="static_allocation", allocated_irQTL_slots=allocated)
+    return queue, (hosts, capacity)
+
+
 def observe(root: Path = DEFAULT_ROOT) -> dict:
     """Return only allowlisted totals and fixed diagnostics, never a grant."""
     root = Path(root).absolute()
     now = datetime.now(timezone.utc)
-    sources, parsed, alerts = {}, {}, []
+    sources, parsed, alerts, documents = {}, {}, [], {}
     parsers = {"eQTL": _queue, "irQTL": _queue, "census": _census,
                "disk": _disk, "ledger": _ledger, "maintenance": _maintenance}
     for name, relative in _PATHS.items():
         source = sources[name] = {}
         try:
-            data = _read(root / relative)
+            data, raw = _read(root / relative)
+            if name in ("eQTL", "ledger", "census"):
+                documents[name] = (data, raw)
             if name in _MAX_AGE:
-                stamp = datetime.fromisoformat(data["utc"].replace("Z", "+00:00"))
-                age = (now - stamp).total_seconds()
+                age = (now - _stamp(data)).total_seconds()
                 source["age_seconds"] = int(age)
                 if not -5 <= age <= _MAX_AGE[name]:
                     source["state"] = "future" if age < 0 else "stale"
@@ -161,8 +235,29 @@ def observe(root: Path = DEFAULT_ROOT) -> dict:
             source["state"] = "fresh" if name in _MAX_AGE else "configuration"
         except FileNotFoundError:
             source["state"] = "missing"
-        except (OSError, RuntimeError, KeyError, AttributeError, TypeError, ValueError, OverflowError):
+        except _INVALID:
             source["state"] = "invalid"
+    terminal = ("eQTL" in documents and documents["eQTL"][0].get("stage") in _TERMINAL)
+    released = ("ledger" in documents and documents["ledger"][0].get("eqtl_complete") is True)
+    verified = "census" in parsed and parsed["census"]["assays"]["eQTL"]["publisher_verified"]
+    if terminal or released or verified:
+        # Require the whole pair even if just one publisher has aged out.
+        # A fresh timestamp by itself cannot make a released ledger live.
+        pair = ("eQTL", "ledger")
+        for name in pair:
+            parsed.pop(name, None)
+        try:
+            _require(all(sources[k]["state"] in ("fresh", "stale") for k in pair))
+            parsed["eQTL"], parsed["ledger"] = _terminal_pair(root, now, documents, parsed["census"])
+            sources["eQTL"].update(state="terminal", handoff_verified=True)
+            sources["ledger"]["state"] = "static"
+        except FileNotFoundError:
+            alerts.append("handoff.missing")
+        except _INVALID:
+            alerts.append("handoff.unconfirmed")
+        for name in pair:
+            if name not in parsed and sources[name]["state"] == "fresh":
+                sources[name]["state"] = "unconfirmed"
     for name, source in sources.items():
         if name not in parsed:
             alerts.append(f"{name}.{source['state']}")
