@@ -8,7 +8,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import automatic, fleet, maintenance, priority as scoring
+from . import accounting, automatic, fleet, maintenance, preemption, priority as scoring, reservations
+from .spec import validate_checkpoint
 
 ACTIVE = ("ASSIGNED", "RUNNING", "CANCELLING", "UNKNOWN")
 FINAL = ("SUCCEEDED", "FAILED", "TIMEOUT", "CANCELLED", "BLOCKED", "LOST")
@@ -82,6 +83,14 @@ class Queue:
             self.db.executescript(fleet.SCHEMA)
         if not self.sql("SELECT 1 FROM sqlite_master WHERE name='priority_policy'").fetchone():
             self.db.executescript(scoring.SCHEMA)
+        if not self.sql("SELECT 1 FROM pragma_table_info('task_priority') WHERE name='assigned_fairshare'").fetchone():
+            with self.transaction():
+                if not self.sql("SELECT 1 FROM pragma_table_info('task_priority') WHERE name='assigned_fairshare'").fetchone():
+                    self.sql("ALTER TABLE task_priority ADD COLUMN assigned_fairshare INTEGER NOT NULL DEFAULT 0")
+        for marker, schema in (("fairshare_policy", accounting.SCHEMA), ("backfill_policy", reservations.SCHEMA),
+                               ("preemption_policy", preemption.SCHEMA)):
+            if not self.sql("SELECT 1 FROM sqlite_master WHERE name=?", (marker,)).fetchone():
+                self.db.executescript(schema)
 
     def close(self):
         self.db.close()
@@ -166,6 +175,7 @@ class Queue:
             self.event("RESET_FAILURES", f"{node} {project} {partition}")
 
     def submit(self, spec):
+        validate_checkpoint(spec)
         nice = spec.get("nice", 0)
         scoring.validate(spec["priority"], nice)
         if not nice and "nice" in spec:
@@ -228,7 +238,8 @@ class Queue:
         return list(self.sql("""SELECT j.*,b.spec FROM jobs j JOIN batches b ON b.id=j.batch
                      LEFT JOIN task_priority p ON p.job=j.id
                      WHERE j.node=? AND j.status IN ('ASSIGNED','RUNNING','CANCELLING','UNKNOWN')
-                     ORDER BY j.status, j.priority-coalesce(p.nice,0)+coalesce(p.assigned_bonus,0) DESC,
+                     ORDER BY j.status, j.priority-coalesce(p.nice,0)+coalesce(p.assigned_bonus,0)
+                              +coalesce(p.assigned_fairshare,0) DESC,
                               j.id""", (node,)))
 
     def cancel(self, job, batch=False):
@@ -279,6 +290,8 @@ class Queue:
     def constraints(self, batch, spec, node, cfg, remaining, devices, slots):
         """Use the identical placement checks for scheduling and operator explanations."""
         reasons = []
+        if node and spec.get("checkpoint") and not preemption.capable(self, node):
+            reasons.append("checkpoint-capable Linux worker required")
         if spec["partition"] not in cfg["partitions"]:
             reasons.append("partition")
         if cfg["projects"] and spec["project"] not in cfg["projects"]:
@@ -305,12 +318,16 @@ class Queue:
 
     def allocate(self, node, cfg, free):
         remaining, devices, slots = self.remaining(node, cfg, free)
-        if slots <= 0:
+        policy = preemption.settings(self)
+        cooperative = policy["enabled"] and preemption.capable(self, node)
+        if slots <= 0 and not cooperative:
             return
         # All score groups share the original array's concurrency limit.
         scores = scoring.Scores(self)
         excluded = set()
-        for group in scores.groups():
+        groups = scores.groups()
+        guard = reservations.guard(self, node, cfg, free, scores=scores, groups=groups)
+        for group in groups:
             batch = group.batch
             if batch in excluded:
                 continue
@@ -318,7 +335,17 @@ class Queue:
             reasons, limit = self.constraints(batch, spec, node, cfg, remaining, devices, slots)
             if reasons:
                 excluded.add(batch)
+                if (cooperative and (not guard or guard.row["job"] == group.first)
+                        and set(reasons) <= {"GPU count", "no task slots", *remaining}):
+                    requested = preemption.choose(self, node, cfg, remaining, devices, slots,
+                                                  group, spec, policy, scores.now)
+                    if requested:
+                        return requested
                 continue
+            if guard:
+                limit = guard.limit(batch, spec, limit)
+                if not limit:
+                    continue
             for job, age in scores.take(group, limit):
                 if len(devices) < spec["gpus"] or any(remaining[k] < spec[k] for k in remaining):
                     break
@@ -331,10 +358,14 @@ class Queue:
                          updated=?,detail='' WHERE id=?""", (node, attempt, token, gpu_ids, now, job["id"]))
                 self.sql("""INSERT INTO attempts(token,job,number,node,assigned,gpu_ids)
                          VALUES(?,?,?,?,?,?)""", (token, job["id"], attempt, node, now, gpu_ids))
-                if age:
-                    self.sql("""INSERT INTO task_priority(job,assigned_bonus) VALUES(?,?)
-                             ON CONFLICT(job) DO UPDATE SET assigned_bonus=excluded.assigned_bonus""",
-                             (job["id"], age))
+                accounting.assigned(self, job["id"], node, token, spec, cfg, now)
+                if guard:
+                    guard.consume(batch, spec, 1, token=token, pending_since=job["updated"])
+                fair = scores.adjustment(batch)
+                if age or fair:
+                    self.sql("""INSERT INTO task_priority(job,assigned_bonus,assigned_fairshare) VALUES(?,?,?)
+                             ON CONFLICT(job) DO UPDATE SET assigned_bonus=excluded.assigned_bonus,
+                             assigned_fairshare=excluded.assigned_fairshare""", (job["id"], age, fair))
                 self.event("ASSIGNED", f"{node} score={group.score}", job["id"])
                 slots -= 1
                 if not slots:
@@ -350,34 +381,58 @@ class Queue:
             self.sql("UPDATE nodes SET identity=?,seen=?,free_mb=? WHERE name=?",
                      (identity, time.time(), free_mb, node))
             maintenance.record_report(self, node, report)
+            preemption.record(self, node, report)
+            reservations.expire(self)
             fleet.heartbeat(self, node, report, free_mb)
             grant = None
             if report and report.get("automatic") is True:
                 grant = automatic.next_action(self, node)
             hold = (self.hold() or self.one("SELECT hold FROM nodes WHERE name=?", node)[0]
                     or maintenance.shared_hold(self, node))
+            requested = None
             if not hold and not automatic.defer_allocation(self, node, report):
-                self.allocate(node, json.loads(row["config"]), free_mb)
+                requested = self.allocate(node, json.loads(row["config"]), free_mb)
             jobs = []
-            for job in self.active(node):
+            active = self.active(node)
+            spool_floor = None
+            for job in active:
                 item = {k: job[k] for k in ("token", "status", "id", "attempt", "updated")}
                 if job["status"] == "ASSIGNED" and not hold:
                     spec = json.loads(job["spec"])
-                    if not self.paused(node, spec):
+                    if (not self.paused(node, spec)
+                            and (not spec.get("checkpoint") or preemption.capable(self, node))):
                         item["request"] = request(job, spec)
+                        if spec.get("checkpoint"):
+                            source = preemption.resume(self, job["id"], spec)
+                            if source:
+                                if spool_floor is None:
+                                    spool_floor = json.loads(row["config"])["reserve_mb"] + sum(
+                                        json.loads(task["spec"])["scratch_mb"] for task in active)
+                                item["spool_floor_mb"] = spool_floor
+                            item["request"].update(checkpoint=spec["checkpoint"],
+                                                   checkpoint_grace=spec["checkpoint_grace"],
+                                                   resume=bool(source), resume_source=source)
+                if requested == job["token"] and job["status"] == "RUNNING":
+                    item["preempt"] = True
                 jobs.append(item)
             return dict(hold=hold, jobs=jobs, update_ticket=maintenance.offer(self, node), automatic=grant)
 
-    def begin(self, node, identity, token):
+    def begin(self, node, identity, token, resume_sha256=None):
         """One launch grant per token. A lost acknowledgement requires reconciliation."""
         with self.transaction():
             machine = self.one("SELECT * FROM nodes WHERE name=? AND identity=?", node, identity)
+            now = time.time()
+            reservations.expire(self, token=token, now=now)
             row = self.sql("""SELECT j.id,b.spec FROM jobs j JOIN batches b ON j.batch=b.id
                            WHERE token=? AND node=? AND status='ASSIGNED'""", (token, node)).fetchone()
             if (not row or machine["hold"] or self.hold() or maintenance.shared_hold(self, node)
                     or self.paused(node, json.loads(row["spec"]))):
                 return False
-            now = time.time()
+            spec = json.loads(row["spec"])
+            if spec.get("checkpoint"):
+                source = preemption.resume(self, row["id"], spec)
+                if not preemption.capable(self, node) or (source and resume_sha256 != source["sha256"]):
+                    return False
             # Recheck undelivered assignments after a drain or a disconnected poll.
             capacity, _, _ = self.remaining(node, json.loads(machine["config"]), machine["free_mb"])
             if not -5 <= now - machine["seen"] <= STALE_SECONDS or capacity["scratch_mb"] < 0:
@@ -423,11 +478,14 @@ class Queue:
                      (job["node"], spec["project"], spec["partition"], int(outcome != "SUCCEEDED"),
                       FAILURE_LIMIT))
         self.event(outcome, f"attempt {job['attempt']} exit {receipt['exit_code']}", job["id"])
-        if outcome in ("FAILED", "TIMEOUT") and job["attempt"] <= spec["retries"]:
-            self.sql("UPDATE task_priority SET assigned_bonus=0 WHERE job=?", (job["id"],))
+        if outcome == "PREEMPTED" or (outcome in ("FAILED", "TIMEOUT")
+                                      and reservations.retry_allowed(self, job, spec)):
+            restart = outcome == "PREEMPTED"
+            detail = "Resume from verified checkpoint" if restart else "Retry after process failure"
+            self.sql("UPDATE task_priority SET assigned_bonus=0,assigned_fairshare=0 WHERE job=?", (job["id"],))
             self.sql("""UPDATE jobs SET status='PENDING',node=NULL,token=NULL,gpu_ids=NULL,
-                     updated=?,detail='Retry after process failure' WHERE id=?""", (now, job["id"]))
-            self.event("RETRY", job=job["id"])
+                     updated=?,detail=? WHERE id=?""", (now, detail, job["id"]))
+            self.event("REQUEUE" if restart else "RETRY", job=job["id"])
         else:
             self.sql("UPDATE jobs SET status=?,updated=?,detail='' WHERE id=?", (outcome, now, job["id"]))
             if outcome != "SUCCEEDED":

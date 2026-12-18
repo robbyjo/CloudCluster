@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import json
 import time
 
+from . import accounting
 from .spec import INT_MAX
 
 SCHEMA = """
@@ -11,7 +12,8 @@ BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS task_priority (
     job INTEGER PRIMARY KEY REFERENCES jobs(id),
     nice INTEGER NOT NULL DEFAULT 0 CHECK (nice BETWEEN -20 AND 19),
-    assigned_bonus INTEGER NOT NULL DEFAULT 0
+    assigned_bonus INTEGER NOT NULL DEFAULT 0,
+    assigned_fairshare INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS jobs_in_batch ON jobs(batch,status,id);
 CREATE TABLE IF NOT EXISTS priority_policy (
@@ -85,6 +87,7 @@ class Scores:
     def __init__(self, q):
         self.q = q
         self.now = time.time()
+        self.penalties = accounting.snapshot(q, self.now)
         settings = policy(q)
         self.period = settings["age_minutes"] * 60
         self.cap = settings["age_cap"]
@@ -99,7 +102,9 @@ class Scores:
             spec = json.loads(self.q.one("SELECT spec FROM batches WHERE id=?", batch)[0])
             self._resources[batch] = {k: spec[k] for k in (
                 "project", "partition", "cpus", "memory_mb", "scratch_mb", "gpus", "gpu_type",
-                "after", "max_parallel")}
+                "after", "max_parallel", "timeout")}
+            if spec.get("checkpoint"):
+                self._resources[batch]["checkpoint"] = spec["checkpoint"]
         return self._resources[batch]
 
     def _after(self, batch):
@@ -128,8 +133,13 @@ class Scores:
     def factors(self, row):
         age = (self.bonus(row["batch"], row["updated"]) if row["status"] == "PENDING"
                else row["assigned_bonus"])
+        fair = (self.penalties.get(row["project"], 0) if row["status"] == "PENDING"
+                else row["assigned_fairshare"])
         return dict(priority=row["priority"], nice=row["nice"], age_points=age,
-                    score=row["priority"] - row["nice"] + age)
+                    fairshare_points=fair, score=row["priority"] - row["nice"] + age + fair)
+
+    def adjustment(self, batch):
+        return self.penalties.get(self.resources(batch)["project"], 0) if self.penalties else 0
 
     def groups(self):
         # Tasks within a submission have contiguous IDs. Keep one count per
@@ -142,7 +152,7 @@ class Scores:
         groups = {}
         for row in rows:
             batch = row["batch"]
-            score = row["adjusted"] + self.bonus(batch, row["since"])
+            score = row["adjusted"] + self.bonus(batch, row["since"]) + self.adjustment(batch)
             group = groups.setdefault((batch, score), Group(batch, score, row["first"], 0))
             group.first = min(group.first, row["first"])
             group.waiting += row["waiting"]
@@ -166,7 +176,7 @@ class Scores:
         tasks = defaultdict(list)
         for row in candidates:
             age = self.bonus(group.batch, row["updated"])
-            tasks[row["adjusted"] + age].append((row, age))
+            tasks[row["adjusted"] + age + self.adjustment(group.batch)].append((row, age))
         if split:
             self._tasks[group.batch] = tasks
         return tasks.pop(group.score)[:limit]

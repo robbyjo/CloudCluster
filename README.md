@@ -1,4 +1,4 @@
-# CloudCluster 0.4
+# CloudCluster 0.5
 
 CloudCluster is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
 
@@ -9,6 +9,17 @@ CloudCluster queues trusted Bash jobs on existing Linux machines. Its coordinato
 ## Task priority
 
 `ccq submit --nice -5 job.sh` gives a task five extra points. Use `ccq sprio` to see the score breakdown and `ccq renice 42 --nice 10` to move pending task 42 down the queue. The highest score among tasks that fit runs first. Existing jobs keep their launch grants. See [task priority](docs/priority.md) for arrays, optional waiting-time credit and Slurm comparisons.
+
+## Sharing a cluster
+
+| Goal | Start here |
+| --- | --- |
+| Attribute CPU-hours, GPU-hours and estimated compute cost | [`ccq accounting --summary`](docs/accounting.md) |
+| Give projects a weighted share of capacity | [`ccq fairshare`](docs/accounting.md#enable-weighted-fair-share) |
+| Protect the projected start of a large job while short jobs run | [`ccq backfill` and `ccq reservations`](docs/reservations.md) |
+| Let urgent work request a checkpoint from a lower-scoring job | [`ccq preemption`](docs/preemption.md) and [a resumable example](examples/checkpoint.sh) |
+
+Accounting records new assignments automatically. The three scheduling policies start disabled. Only checkpoint-aware Linux jobs can be asked to yield. Test a script's recovery in a disposable queue before opting in. Upgrade both ends of every polling session with the same worker spools before using these features.
 
 ## Software updates and reboots
 

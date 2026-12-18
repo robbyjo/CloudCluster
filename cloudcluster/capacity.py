@@ -9,9 +9,8 @@ from fractions import Fraction
 import json
 import math
 import re
-import time
 
-from . import automatic, maintenance, priority
+from . import automatic, maintenance, priority, reservations
 from .queue import FAILURE_LIMIT
 from .spec import LABEL
 
@@ -67,11 +66,10 @@ def _offers(config):
     return dict(sorted(offers.items()))
 
 
-def _demand(q):
+def _demand(q, scores):
     requests, counts = [], []
     pending = 0
     available = {}
-    scores = priority.Scores(q)
     for group in scores.groups():
         batch = group.batch
         n = group.waiting
@@ -104,27 +102,39 @@ class _Host:
     slots: int
     resources: dict
     compatible: list
+    protect_empty: bool = False
 
-    def pack(self, waiting):
-        """Simulate a single priority/FIFO poll with ordinary backfill."""
+    def pack(self, waiting, guard=None):
+        """Simulate a single worker poll in score order."""
         remaining, slots, resources = list(waiting), self.slots, self.resources.copy()
-        for i, spec in self.compatible:
+        empty = self.protect_empty
+        for i, batch, spec in self.compatible:
             if not remaining[i]:
                 continue
             n = min(remaining[i], slots)
             for key, available in resources.items():
                 if spec[key]:
                     n = min(n, available // spec[key])
+            if guard:
+                n = guard.limit(batch, spec, n)
+                if n:
+                    guard.consume(batch, spec, n)
             remaining[i] -= n
             for key in resources:
                 resources[key] -= n * spec[key]
             slots -= n
+            if empty and remaining[i] and slots:
+                # On a new worker, earlier assignments have no known launch
+                # time. Protect the first blocked task with no guessed release.
+                resources = reservations.uncertain_spare(resources | {"slots": slots}, spec)
+                slots = resources.pop("slots")
+                empty = False
             if slots == 0:
                 break
         return tuple(remaining)
 
 
-def _host(q, requests, cfg, name=None, free=None):
+def _host(q, requests, cfg, name=None, free=None, *, protect_empty=False):
     if name is None:
         # An offer declares usable scratch after the operating reserve.
         resources = {k: cfg[k] for k in ("cpus", "memory_mb", "scratch_mb")}
@@ -137,8 +147,8 @@ def _host(q, requests, cfg, name=None, free=None):
             reasons, _ = q.constraints(batch, spec, name, cfg, resources, devices, slots)
             fits[batch] = not reasons
         if fits[batch]:
-            compatible.append((i, spec))
-    return _Host(slots, resources | {"gpus": len(devices)}, compatible)
+            compatible.append((i, batch, spec))
+    return _Host(slots, resources | {"gpus": len(devices)}, compatible, protect_empty)
 
 
 def _idle(q, row, managed, grace, now):
@@ -159,10 +169,12 @@ def _idle(q, row, managed, grace, now):
 
 
 def _snapshot(q, offers, managed, grace):
-    now = time.time()
     if q.hold():
-        return q.one("SELECT count(*) FROM jobs WHERE status='PENDING'")[0], (), [], {}, [], True
-    pending, requests, counts = _demand(q)
+        return q.one("SELECT count(*) FROM jobs WHERE status='PENDING'")[0], 0, (), {}, [], True
+    scores = priority.Scores(q)
+    now = scores.now
+    protect = reservations.policy(q)["enabled"]
+    pending, requests, counts = _demand(q, scores)
     workers, retire = [], []
     for row in q.sql("SELECT * FROM nodes ORDER BY name"):
         name = row["name"]
@@ -172,15 +184,31 @@ def _snapshot(q, offers, managed, grace):
         cfg = json.loads(row["config"])
         host = _host(q, requests, cfg, name, row["free_mb"])
         if not row["hold"] and host.compatible:
-            workers.append(host)
+            rank = host.compatible[0][0] if protect else 0
+            order = (rank, len({batch for _, batch, _ in host.compatible}),
+                     host.resources["gpus"], host.slots, name)
+            workers.append((order, host, name, cfg, row["free_mb"]))
         elif (not host.compatible and cfg.get("provider") != "local" and host.resources["scratch_mb"] >= 0
               and _idle(q, row, managed, grace, now)):
             retire.append({"node": name})
-    # Consume specialized workers first, preserving general-purpose slots.
-    workers.sort(key=lambda h: (len({requests[i][0] for i, _ in h.compatible}),
-                                h.resources["gpus"], h.slots))
-    choices = {name: _host(q, requests, cfg) for name, (_, _, cfg) in offers.items()}
-    return pending, counts, workers, choices, retire, False
+    # Prefer specialists. With reservations enabled, first give workers that
+    # can take the queue head a chance to free other workers' projections.
+    waiting = counts
+    for _, host, name, cfg, free in sorted(workers):
+        if not any(waiting):
+            break
+        guard = None
+        if protect:
+            # Recompute against residual demand. A task already covered by an
+            # earlier poll must not reserve resources on a second worker.
+            groups = (priority.Group(batch, 0, 0, n)
+                      for (batch, _), n in zip(requests, waiting) if n)
+            guard = reservations.guard(q, name, cfg, free, scores=scores,
+                                       groups=groups, identify=False)
+        waiting = host.pack(waiting, guard)
+    choices = {name: _host(q, requests, cfg, protect_empty=protect)
+               for name, (_, _, cfg) in offers.items()}
+    return pending, sum(counts), waiting, choices, retire, False
 
 
 def _select(waiting, offers, choices, limit, budget):
@@ -245,14 +273,11 @@ def plan(q, config) -> dict:
     if own:
         q.sql("BEGIN")
     try:
-        pending, waiting, workers, choices, retire, held = _snapshot(q, offers, managed, grace)
+        pending, eligible, waiting, choices, retire, held = _snapshot(q, offers, managed, grace)
     finally:
         if own:
             q.db.rollback()
 
-    eligible = sum(waiting)
-    for host in workers:
-        waiting = host.pack(waiting)
     covered = eligible - sum(waiting)
     left, cost, path, pruned = _select(waiting, offers, choices, limit, budget)
     counts, tasks = Counter(path), Counter()

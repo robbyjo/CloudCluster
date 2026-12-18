@@ -7,7 +7,7 @@ import re
 import shutil
 from contextlib import contextmanager, nullcontext
 
-from . import automatic, maintenance
+from . import automatic, maintenance, preemption
 from .queue import digest, encode
 
 CHUNK = 1024 * 1024
@@ -22,7 +22,7 @@ def validate(receipt, assignment, spec):
         if receipt[key] != assignment[column]:
             raise ValueError("Wrong attempt")
     status = receipt["status"]
-    if status not in ("SUCCEEDED", "FAILED", "CANCELLED", "TIMEOUT"):
+    if status not in ("SUCCEEDED", "FAILED", "CANCELLED", "TIMEOUT", "PREEMPTED"):
         raise ValueError("Invalid outcome")
     if type(receipt["exit_code"]) is not int or (receipt["exit_code"] == 0) != (status == "SUCCEEDED"):
         raise ValueError("Inconsistent exit code")
@@ -31,12 +31,19 @@ def validate(receipt, assignment, spec):
     expected = {"stdout.log", "stderr.log"}
     if status == "SUCCEEDED":
         expected.update("work/" + p for p in spec["outputs"])
+    elif status == "PREEMPTED":
+        if not spec.get("checkpoint") or receipt["exit_code"] != 85:
+            raise ValueError("Invalid checkpoint return")
+        checkpoint = "work/" + spec["checkpoint"]
+        expected.add(checkpoint)
     if not isinstance(receipt["files"], dict) or set(receipt["files"]) != expected:
         raise ValueError("Result set does not match submission")
     for meta in receipt["files"].values():
         if (type(meta["size"]) is not int or meta["size"] < 0 or
                 not re.fullmatch("[a-f0-9]{64}", meta["sha256"])):
             raise ValueError("Invalid file metadata")
+    if status == "PREEMPTED" and not 0 < receipt["files"][checkpoint]["size"] <= 1024**3:
+        raise ValueError("Invalid checkpoint size")
 
 
 def sync_dirs(directory):
@@ -141,6 +148,8 @@ def accept(queue, node, identity, receipt, stream):
     assignment = lookup(queue, node, identity, receipt["token"])
     spec = json.loads(assignment["spec"])
     validate(receipt, assignment, spec)
+    if receipt["status"] == "PREEMPTED":
+        preemption.authorized(queue, assignment["token"])
     dest = destination(queue, assignment["job"], assignment["number"])
     if not dest.parent.is_dir():
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -176,6 +185,30 @@ def accept(queue, node, identity, receipt, stream):
         return {"accepted": True, "duplicate": False}
 
 
+def send_checkpoint(queue, node, identity, token, sink):
+    """Stream only the last committed checkpoint for this new assignment."""
+    current = queue.one("""SELECT j.id,b.spec FROM jobs j JOIN batches b ON b.id=j.batch
+                         JOIN nodes n ON n.name=j.node WHERE j.token=? AND j.node=?
+                         AND n.identity=? AND j.status='ASSIGNED'""", token, node, identity)
+    spec = json.loads(current["spec"])
+    meta = preemption.resume(queue, current["id"], spec)
+    if not meta:
+        raise ValueError("No verified checkpoint available")
+    path = destination(queue, current["id"], meta["attempt"]) / "work" / spec["checkpoint"]
+    if path.resolve() != path or not path.is_file() or path.stat().st_size != meta["size"]:
+        raise ValueError("Missing or changed checkpoint")
+    with path.open("rb") as data:
+        sink.write(encode(meta).encode() + b"\n")
+        left = meta["size"]
+        while left:
+            part = data.read(min(CHUNK, left))
+            if not part:
+                raise EOFError("Short checkpoint")
+            sink.write(part)
+            left -= len(part)
+    sink.flush()
+
+
 def serve(queue, source, sink):
     """A single worker's stdio channel. No network listener or remote shell input."""
     header_limit = 2 * 1024 * 1024
@@ -194,7 +227,10 @@ def serve(queue, source, sink):
             case "automatic_result" if data["node"]:
                 result = automatic.record(queue, *who, data["grant"], data["code"])
             case "begin":
-                result = queue.begin(*who, data["token"])
+                result = queue.begin(*who, data["token"], data.get("resume_sha256"))
+            case "resume":
+                send_checkpoint(queue, *who, data["token"], sink)
+                continue
             case "unknown":
                 result = queue.unknown(*who, data["token"])
             case "ack":

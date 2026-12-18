@@ -1,4 +1,5 @@
 """Worker pulls work over a reusable SSH session. Job processes never depend on it."""
+import hashlib
 import json
 import os
 import random
@@ -7,6 +8,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -47,7 +49,7 @@ class Channel:
                 proc.kill()
                 proc.wait()
 
-    def call(self, op, directory=None, **fields):
+    def call(self, op, directory=None, *, download=None, expected=None, **fields):
         if self.proc is None:
             self.proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         p = self.proc
@@ -72,7 +74,22 @@ class Channel:
             line = p.stdout.readline()
             if not line:
                 raise ConnectionError("Coordinator unavailable or rejected request")
-            return json.loads(line)
+            result = json.loads(line)
+            if op == "resume":
+                if result != expected:
+                    raise ValueError("Unexpected checkpoint metadata")
+                left = result["size"]
+                h = hashlib.sha256()
+                while left:
+                    part = p.stdout.read(min(CHUNK, left))
+                    if not part:
+                        raise EOFError("Interrupted checkpoint transfer")
+                    download.write(part)
+                    h.update(part)
+                    left -= len(part)
+                if h.hexdigest() != expected["sha256"]:
+                    raise ValueError("Checkpoint checksum mismatch")
+            return result
         except BaseException:
             self.close()
             raise
@@ -147,6 +164,30 @@ class Worker:
         self.channel.close()
         self.lock.close()
 
+    def restore(self, directory, token, source, floor_mb=0):
+        target = directory / "resume.bin"
+        if type(source["size"]) is not int or not 0 < source["size"] <= 1024**3:
+            raise ValueError("Invalid checkpoint size")
+        if target.exists() or target.is_symlink():
+            if target.resolve() != target or not target.is_file() or target.stat().st_size != source["size"]:
+                raise ValueError("Invalid saved checkpoint")
+            with target.open("rb") as data:
+                if hashlib.file_digest(data, "sha256").hexdigest() != source["sha256"]:
+                    raise ValueError("Changed saved checkpoint")
+            return
+        if shutil.disk_usage(directory).free < floor_mb * 1048576 + source["size"]:
+            raise ValueError("Insufficient spool space to restore without using reserved capacity")
+        fd, name = tempfile.mkstemp(dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                self.channel.call("resume", token=token, download=out, expected=source)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(name, target)
+            _sync_dir(directory)
+        finally:
+            Path(name).unlink(missing_ok=True)
+
     def start(self, directory, item):
         directory.mkdir(mode=0o700, exist_ok=True)
         _sync_dir(self.spool)
@@ -155,7 +196,14 @@ class Worker:
             _publish(path, item["request"])
         if json.loads(path.read_bytes()) != item["request"]:
             raise ValueError("Worker request does not match the assignment")
-        if not self.channel.call("begin", token=item["token"]):
+        grant = dict(token=item["token"])
+        if item["request"].get("resume"):
+            source = item["request"]["resume_source"]
+            self.restore(directory, item["token"], source, item["spool_floor_mb"])
+            if shutil.disk_usage(directory).free < item["spool_floor_mb"] * 1048576:
+                raise ValueError("Insufficient spool space after checkpoint restore")
+            grant["resume_sha256"] = source["sha256"]
+        if not self.channel.call("begin", **grant):
             return
         cmd = [sys.executable, "-B", "-m", "cloudcluster.runner", str(directory)]
         if self.scope:
@@ -235,6 +283,7 @@ class Worker:
         free = shutil.disk_usage(self.spool).free // 1048576
         report = maintenance.heartbeat(self.pending_returns(), self.maintenance_hook)
         report["instance_id"] = self.instance_id
+        report["checkpoint"] = sys.platform == "linux"
         report["scheduled"] = bool(self.update_hook)
         report["automatic"] = bool(self.update_hook and not self.children and not report["pending"])
         response = self.channel.call("poll", free_mb=free, report=report)
@@ -245,14 +294,14 @@ class Worker:
             token = item["token"]
             if not re.fullmatch("[a-f0-9]{48}", token):
                 raise ValueError("Invalid assignment token")
-            if item["status"] == "CANCELLING":
+            if item["status"] == "CANCELLING" or (item["status"] == "RUNNING" and item.get("preempt")):
                 directory = self.spool / token
                 try:
-                    marker = directory / "cancel"
+                    marker = directory / ("cancel" if item["status"] == "CANCELLING" else "preempt")
                     if directory.is_dir() and not marker.exists() and not (directory / "receipt.json").exists():
                         marker.touch()
                 except OSError as exc:
-                    errors.append(f"job {item['id']} cancellation: {exc}")
+                    errors.append(f"job {item['id']} signal: {exc}")
 
         # Committed jobs disappear from polls even if the SSH reply was lost.
         active = {item["token"] for item in jobs}

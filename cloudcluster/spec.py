@@ -132,6 +132,9 @@ def _parser(header=False):
     single("--nice", type=partial(_integer, low=-20, high=19),
            help="queue score only (-20 to 19, default 0). Lower values run first")
     single("--retries", type=partial(_integer, low=0, high=100))
+    single("--checkpoint", type=_label, metavar="FILE",
+           help="Opt in to cooperative checkpoint and resume on Linux")
+    single("--checkpoint-grace", type=partial(_integer, high=86400), metavar="SECONDS")
     single("--after", type=_after, metavar="ID[,ID...]")
     single("-d", "--dependency", dest="after", type=partial(_after, dependency=True),
            metavar="afterok:ID[:ID...]")
@@ -207,6 +210,21 @@ def _results(paths):
     return paths
 
 
+def validate_checkpoint(spec):
+    if "checkpoint" not in spec:
+        if "checkpoint_grace" in spec:
+            raise ValueError("--checkpoint-grace requires --checkpoint")
+        return
+    name = spec["checkpoint"]
+    grace = spec.get("checkpoint_grace")
+    if not isinstance(name, str) or not re.fullmatch(LABEL, name):
+        raise ValueError("Checkpoint must be a single filename")
+    if type(grace) is not int or not 1 <= grace <= 86400:
+        raise ValueError("Checkpoint grace must be 1 to 86400 seconds")
+    if any(path.split("/")[0] == name for path in spec["outputs"]):
+        raise ValueError("Checkpoint must be separate from declared results")
+
+
 def parse_submit(argv: list[str]) -> dict:
     """Parse a job submission without inheriting any of the submitter's environment."""
     cli = vars(_parser().parse_args(argv))
@@ -216,6 +234,9 @@ def parse_submit(argv: list[str]) -> dict:
     entries = header.pop("env", []) + cli.pop("env", [])
     results = header.pop("result", []) + cli.pop("result", [])
     options = header | cli
+    if "checkpoint" in options:
+        options.setdefault("checkpoint_grace", 60)
+    validate_checkpoint(dict(options, outputs=results))
     # Explicit zero can override a header while preserving pre-nice submission digests.
     if options.get("nice") == 0:
         del options["nice"]

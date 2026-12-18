@@ -44,7 +44,9 @@ from both sources accumulate.
 | `--after 12,17` or `-d` / `--dependency afterok:12:17` | Wait for every listed dependency to succeed. |
 | `--priority` | Base priority. Higher values run first, default 0. |
 | `--nice` | [Queue score](priority.md) adjustment from −20 to 19, default 0. A negative value raises priority. |
-| `--retries` | Additional attempts allowed, 0 to 100. Defaults to 0. Only retry work that is safe to repeat. |
+| `--retries` | Retries after a failure or timeout, 0 to 100. Defaults to 0. Checkpoint resumes and expired unlaunched grants do not consume this allowance. |
+| `--checkpoint FILE` | Opt in to [cooperative preemption](preemption.md) on Linux. Use a simple filename separate from final outputs. |
+| `--checkpoint-grace SECONDS` | Advisory response interval of 1 to 86,400 seconds. Requires `--checkpoint`. Defaults to 60. |
 | `--key` | Optional idempotency key. Reuse it when resending the same submission after a lost connection. |
 | `--env NAME=value` | Explicit variable. Up to 128 distinct names and 64 KiB in total. Scheduler, shell startup and device variables are reserved. |
 | `--result path` | Required regular file in the task working directory. Up to 128 unique relative paths, with no symlinks, `.` or `..` components. |

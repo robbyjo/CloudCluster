@@ -2,7 +2,9 @@
 
 CloudCluster gives each pending task an integer score. Higher scores go first among tasks a worker can run. A tie goes to the smaller task ID. The same ordering drives the [capacity planner](elasticity.md).
 
-**Score = base priority − nice + waiting-time credit.**
+**Score = base priority − nice + waiting-time credit + fair-share points.**
+
+[Fair share](accounting.md) applies a bounded deduction based on each project's weighted recent CPU and GPU allocation. It starts at zero and freezes at assignment along with the waiting credit. The examples below use the default policy.
 
 Both base priority and nice default to zero. Waiting-time credit is off by default. The adjustment uses the [Linux nice range](https://man7.org/linux/man-pages/man2/getpriority.2.html) of −20 through 19. It controls queue placement only. Running processes keep their CPU scheduling settings and GPU allocations.
 
@@ -47,7 +49,7 @@ A bounded boost helps older work compete within a priority band. For example, a 
 
 ## How to interpret the order
 
-The list shows priority, not a guaranteed start time. A job still needs a matching project, partition, devices, memory, scratch space and free slot. A drain, dependency, failure hold or array limit can also keep it waiting. Use `ccq explain ID` to check these constraints. An array split into several priority levels still shares its original parallelism limit. A lower-scoring task can run when it fits and a higher-scoring one cannot. CloudCluster does not evict running work.
+The list ranks pending tasks. A job still needs a matching project, partition, devices, memory, scratch space and free slot. A drain, dependency, failure hold or array limit can also keep it waiting. Use `ccq explain ID` to check these constraints. An array split into several priority levels still shares its original parallelism limit. A lower-scoring task can run when it fits and a higher-scoring one cannot. [Reservation-aware backfill](reservations.md) can limit that placement. [Cooperative preemption](preemption.md) can request a checkpoint from an opted-in running job. Both policies start disabled.
 
 For upgrades, keep existing holds, update the coordinator and reconnect any long-lived worker polling sessions with their original spools before relying on the new ordering. Old polling processes retain the code that launched them. Opening an older queue adds priority metadata without changing existing submissions. The defaults preserve its original priority order.
 
@@ -55,4 +57,4 @@ For upgrades, keep existing holds, update the coordinator and reconnect any long
 
 The score breakdown follows the idea behind [Slurm sprio](https://slurm.schedmd.com/sprio.html). The nice adjustment and bounded waiting credit draw on [Slurm multifactor scheduling](https://slurm.schedmd.com/priority_multifactor.html). CloudCluster uses a smaller Linux-style range and a single trusted account. Anyone with operator access can raise or lower a pending task's score.
 
-Two useful next steps for a shared GPU fleet are [reservation-aware backfill](https://slurm.schedmd.com/sched_config.html) to protect the projected start of large jobs and [project fair-share](https://slurm.schedmd.com/fair_tree.html) to balance recent usage across projects. Both require more information than a queue score alone. Backfill needs realistic wall-time estimates and planned availability. Fair-share needs project allocations and reliable CPU and GPU usage accounting.
+Compare [Slurm scheduling](https://slurm.schedmd.com/sched_config.html) and [Fair Tree](https://slurm.schedmd.com/fair_tree.html). CloudCluster protects one pending task per worker and uses flat project weights. Its [accounting report](accounting.md) explains allocated CPU and GPU time and estimated compute cost.

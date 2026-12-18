@@ -9,7 +9,8 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from . import __version__, automatic, cloud, irqtl, maintenance, priority, spec, transfer, update, worker
+from . import (__version__, accounting, automatic, cloud, irqtl, maintenance,
+               preemption, priority, reservations, spec, transfer, update, worker)
 from .queue import Queue, ACTIVE, FAILURE_LIMIT, STALE_SECONDS
 
 DEFAULT = Path.home() / ".local/state/cloudcluster"
@@ -22,6 +23,17 @@ def arguments(argv):
     p.add_argument("--json", action="store_true", help="Print machine-readable queue listings")
     sub = p.add_subparsers(dest="command", required=True)
     cloud.arguments(sub)
+    accounting.arguments(sub)
+    for name, help_text in (("backfill", "Protect the start of waiting jobs"),
+                            ("preemption", "Allow cooperative checkpoint requests")):
+        policy = sub.add_parser(name, allow_abbrev=False, help=help_text)
+        toggle = policy.add_mutually_exclusive_group()
+        toggle.add_argument("--enable", dest="enabled", action="store_true", default=None)
+        toggle.add_argument("--disable", dest="enabled", action="store_false")
+        if name == "preemption":
+            policy.add_argument("--min-gap", type=int, help="Required positive score difference")
+            policy.add_argument("--max-per-job", type=int, help="Limit requests per checkpointable task")
+    sub.add_parser("reservations", help="List projected task starts protected by backfill")
     sub.add_parser("init", help="Initialize a drained cluster")
     sub.add_parser("submit", help="Submit a Bash job or array. See ccq submit --help", add_help=False)
     sub.add_parser("status", help="Cluster holds, capacity, jobs and failure streaks")
@@ -178,7 +190,7 @@ def nodes(q):
 def explain(q, job_id):
     job = show(q, job_id)
     answer = dict(job=job_id, status=job["status"], node=job["node"], detail=job["detail"])
-    answer.update({k: job[k] for k in ("priority", "nice", "age_points", "score")})
+    answer.update({k: job[k] for k in ("priority", "nice", "age_points", "fairshare_points", "score")})
     if job["status"] != "PENDING":
         return answer
     answer.update(cluster_hold=q.hold(), workers={})
@@ -191,6 +203,10 @@ def explain(q, job_id):
             why.insert(0, "node hold: " + node["hold"])
         if node["health"] != "ONLINE":
             why.insert(0, "heartbeat: " + node["health"])
+        if not why and not answer["cluster_hold"]:
+            guard = reservations.guard(q, node["node"], node["configured"], node["observed_free_mb"])
+            if guard and (reason := guard.reason(job["batch"], job["spec"])):
+                why.append(reason)
         answer["workers"][node["node"]] = why
     if not answer["workers"]:
         answer["detail"] = "No nodes registered"
@@ -205,7 +221,8 @@ def listing(q, args):
     ranked = args.command == "sprio"
     query = """SELECT j.id,j.batch,j.idx,b.project,b.name,j.priority,j.status,j.attempt,
                j.node,j.detail,n.seen,j.updated,coalesce(p.nice,0) AS nice,
-               coalesce(p.assigned_bonus,0) AS assigned_bonus FROM jobs j JOIN batches b ON j.batch=b.id
+               coalesce(p.assigned_bonus,0) AS assigned_bonus,
+               coalesce(p.assigned_fairshare,0) AS assigned_fairshare FROM jobs j JOIN batches b ON j.batch=b.id
                LEFT JOIN nodes n ON j.node=n.name LEFT JOIN task_priority p ON p.job=j.id"""
     if ranked:
         query += " WHERE j.status='PENDING'"
@@ -220,14 +237,14 @@ def listing(q, args):
             continue
         data = dict(row)
         data.update(scores.factors(row))
-        del data["assigned_bonus"], data["updated"]
+        del data["assigned_bonus"], data["assigned_fairshare"], data["updated"]
         seen = data.pop("seen")
         if row["status"] in ACTIVE and seen and time.time()-seen > STALE_SECONDS:
             data["detail"] = "STALE heartbeat. Reservation retained."
         rows.append(data)
     if ranked or args.sort == "priority":
         rows.sort(key=lambda r: (0, -r["score"], r["id"]) if r["status"] == "PENDING" else (1, 0, r["id"]))
-    cols = ["id", "batch", "idx", "project", "name", "priority", "nice", "age_points", "score"]
+    cols = ["id", "batch", "idx", "project", "name", "priority", "nice", "age_points", "fairshare_points", "score"]
     if ranked:
         if args.job is not None and not rows:
             raise ValueError("No pending task matching that ID and filters")
@@ -243,11 +260,12 @@ def listing(q, args):
 
 
 def show(q, job):
-    row = dict(q.one("""SELECT j.*,b.created,b.spec,b.digest,coalesce(p.nice,0) AS nice,
+    row = dict(q.one("""SELECT j.*,b.created,b.project,b.spec,b.digest,coalesce(p.nice,0) AS nice,
+                      coalesce(p.assigned_fairshare,0) AS assigned_fairshare,
                       coalesce(p.assigned_bonus,0) AS assigned_bonus FROM jobs j JOIN batches b ON
                       b.id=j.batch LEFT JOIN task_priority p ON p.job=j.id WHERE j.id=?""", job))
     row.update(priority.Scores(q).factors(row))
-    del row["assigned_bonus"]
+    del row["assigned_bonus"], row["assigned_fairshare"]
     row["spec"] = json.loads(row["spec"])
     row["attempts"] = []
     for r in q.sql("SELECT * FROM attempts WHERE job=? ORDER BY number", (job,)):
@@ -302,6 +320,14 @@ def maintain(q, a):
 
 def operate(q, a):
     match a.command:
+        case "accounting" | "fairshare":
+            return accounting.run(q, a)
+        case "backfill":
+            return reservations.policy(q, a.enabled)
+        case "reservations":
+            return reservations.listing(q)
+        case "preemption":
+            return preemption.policy(q, a.enabled, a.min_gap, a.max_per_job)
         case "cloud":
             return cloud.run(q, a)
         case "init":

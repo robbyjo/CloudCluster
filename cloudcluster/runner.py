@@ -4,6 +4,8 @@ The worker writes request.json before launch and can later touch cancel.
 started.json is an exclusive lifetime claim. Even after an abrupt stop, another
 invocation cannot rerun the same attempt. A claim without receipt.json needs
 reconciliation. A receipt seals exit status, logs and any successful outputs.
+Linux jobs can opt in to a cooperative USR1 request and publish a fresh
+checkpoint with exit 85. The grace interval is advisory.
 These are trusted Bash jobs running as the worker account, not a sandbox.
 """
 
@@ -12,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -49,6 +52,30 @@ def _identity():
     return result
 
 
+def _checkpoint_file(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 1024**3:
+        raise ValueError("Expected a nonempty regular checkpoint file up to 1 GiB")
+    return info
+
+
+def _checkpoint_env(job, work):
+    name = job.get("checkpoint")
+    if not name:
+        if job.get("resume"):
+            raise ValueError("Resuming requires a checkpoint declaration")
+        return {}
+    if (not isinstance(name, str) or not name.isprintable() or name in (".", "..")
+            or any(char in name for char in "/\\:") or len(name.encode()) > 255):
+        raise ValueError("Expected a simple checkpoint filename")
+    if type(job.get("checkpoint_grace")) is not int or job["checkpoint_grace"] <= 0:
+        raise ValueError("Expected a positive checkpoint grace interval")
+    resume = work.parent / "resume.bin"
+    if job.get("resume"):
+        _checkpoint_file(resume)
+    return dict(CCQ_CHECKPOINT=str(work / name), CCQ_RESUME=str(resume) if job.get("resume") else "")
+
+
 def _environment(job, work):
     # Do not copy the launcher's SSH, cloud, shell or Python environment.
     env = {"LANG": "C.UTF-8", "OMP_NUM_THREADS": str(job["cpus"]), **job["env"]}
@@ -64,6 +91,7 @@ def _environment(job, work):
     for key in ("min", "max", "step", "count"):
         if f"array_{key}" in job:
             env[f"SLURM_ARRAY_TASK_{key.upper()}"] = str(job[f"array_{key}"])
+    env.update(_checkpoint_env(job, work))
     if os.name == "nt":
         env["SystemRoot"] = os.environ["SystemRoot"]
     return env
@@ -100,6 +128,51 @@ def _stop_group(proc, interrupted):
     proc.wait(timeout=5)
 
 
+class _Preemption:
+    """Only signal a job with an installed handler. USR1 otherwise terminates it."""
+
+    def __init__(self, base, job):
+        if sys.platform != "linux":
+            raise ValueError("Cooperative checkpoints require a Linux worker")
+        self.base = base
+        self.path = base / "work" / job["checkpoint"]
+        self.grace = job["checkpoint_grace"]
+        self.deadline = self.sent = None
+        self.overdue = self.preexisting = False
+
+    def poll(self, pid):
+        if self.deadline is None:
+            if not (self.base / "preempt").is_file():
+                return
+            self.deadline = time.monotonic() + self.grace
+        try:
+            if not self.overdue and time.monotonic() >= self.deadline:
+                self.overdue = True
+                _publish(self.base / "preempt-overdue.json", dict(at=time.time(), grace=self.grace))
+            if self.sent is not None or self.overdue:
+                return
+            status = Path("/proc", str(pid), "status").read_text()
+            mask = next((s.split()[1] for s in status.splitlines() if s.startswith("SigCgt:")), "0")
+            if not int(mask, 16) & (1 << (signal.SIGUSR1 - 1)):
+                return
+            # Capture a same-filesystem timestamp just before signaling the main
+            # process. Never signal its group or reissue a request after the grace.
+            marker = self.base / "preempt-signal.json"
+            _publish(marker, dict(at=time.time(), pid=pid))
+            stamp = marker.stat().st_mtime_ns
+            self.preexisting = os.path.lexists(self.path)
+            os.kill(pid, signal.SIGUSR1)
+            self.sent = stamp
+        except OSError:
+            # A disappearing process or unavailable signal must not abort live work.
+            return
+
+    def verify(self):
+        info = _checkpoint_file(self.path)
+        if self.preexisting or info.st_mtime_ns < self.sent or info.st_nlink != 1:
+            raise ValueError("Checkpoint must be newly written after the signal")
+
+
 def _execute(base, job, stdout, stderr, stop):
     work = base / "work"
     work.mkdir()
@@ -108,9 +181,11 @@ def _execute(base, job, stdout, stderr, stop):
     cancel = base / "cancel"
     if stop() or cancel.exists():
         return "CANCELLED", 130
+    env = _environment(job, work)
+    preemption = _Preemption(base, job) if job.get("checkpoint") else None
     proc = subprocess.Popen(
         [_bash(), "--noprofile", "--norc", "../job.sh"],
-        cwd=work, env=_environment(job, work), start_new_session=True,
+        cwd=work, env=env, start_new_session=True,
         stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
     )
     deadline = time.monotonic() + job["timeout"]
@@ -121,11 +196,16 @@ def _execute(base, job, stdout, stderr, stop):
                 return "CANCELLED", 130
             if time.monotonic() >= deadline:
                 return "TIMEOUT", 124
+            if preemption:
+                preemption.poll(proc.pid)
             time.sleep(0.1)
         interrupted = False
     finally:
         _stop_group(proc, interrupted)
     code = proc.returncode
+    if code == 85 and preemption and preemption.sent is not None:
+        preemption.verify()
+        return "PREEMPTED", code
     return ("FAILED" if code else "SUCCEEDED"), (128 - code if code < 0 else code)
 
 
@@ -183,6 +263,8 @@ def _run(base, stop):
             receipt["files"][log] = _describe(base, log)
         if status == "SUCCEEDED":
             receipt["files"].update(_outputs(base, job["outputs"]))
+        elif status == "PREEMPTED":
+            receipt["files"].update(_outputs(base, [job["checkpoint"]]))
     except (OSError, ValueError) as exc:
         status, code, receipt["message"] = "FAILED", 125, str(exc)
     receipt.update(status=status, exit_code=code, finished=time.time())
