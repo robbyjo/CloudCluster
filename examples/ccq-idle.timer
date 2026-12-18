@@ -1,0 +1,11 @@
+[Unit]
+Description=Check CloudCluster idle workers each minute
+
+[Timer]
+OnStartupSec=1min
+OnUnitInactiveSec=1min
+AccuracySec=10s
+Unit=ccq-idle.service
+
+[Install]
+WantedBy=timers.target

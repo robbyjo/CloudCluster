@@ -284,6 +284,7 @@ class Worker:
         report = maintenance.heartbeat(self.pending_returns(), self.maintenance_hook)
         report["instance_id"] = self.instance_id
         report["checkpoint"] = sys.platform == "linux"
+        report["busy"] = bool(self.children)
         report["scheduled"] = bool(self.update_hook)
         report["automatic"] = bool(self.update_hook and not self.children and not report["pending"])
         response = self.channel.call("poll", free_mb=free, report=report)

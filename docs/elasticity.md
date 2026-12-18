@@ -1,8 +1,61 @@
 # Compute and storage budgets
 
-CloudCluster can grow and shrink a dedicated GCP worker pool. It uses the existing queue and SSH transport. The planner is provider independent. The GCP implementation operates in one project, one zone and one naming prefix per profile. Keep other schedulers and the coordinator outside that pool.
+CloudCluster can manage dedicated Linux worker pools on four providers. Each pool has a profile, inventory and spending limits. All pools can serve the same coordinator over private SSH. Give each pool a unique prefix. Keep the coordinator and workers owned by other schedulers outside every managed pool.
 
-## Preview before enabling changes
+| Provider | Example profile | Private image entry point | Compute support |
+| --- | --- | --- | --- |
+| Google Cloud | [GCP](../examples/gcp-capacity.json) | [GCP worker](../examples/gcp-worker.sh) | Standard and explicitly restricted Spot |
+| [AWS](aws.md) | [EC2](../examples/aws-capacity.json) | [EC2 worker](../examples/aws-worker.sh) | On-demand, encrypted gp3 root |
+| [Azure](azure.md) | [Azure VM](../examples/azure-capacity.json) | [Azure worker](../examples/azure-worker.sh) | On-demand, existing private NICs |
+| [Oracle Cloud](oci.md) | [OCI](../examples/oci-capacity.json) | [OCI worker](../examples/oci-worker.sh) | On-demand, Balanced boot volumes |
+
+Use the matching provider CLI on the coordinator. CloudCluster never reads provider credentials from the profile. The sample identifiers and prices are placeholders. Prices and caps are local to one profile. For multiple pools, split the overall spending limit among profiles. Use distinct project or partition eligibility for demand-driven pools to avoid buying overlapping capacity while other workers are joining.
+
+## Request one worker
+
+`spawn` works without a queued job. It selects the lowest estimated cost standard offer within the profile's budget, using the hourly compute price plus the boot disk's estimated monthly cost divided by 730. Specify `--offer` for a particular shape, capacity or eligible Spot offer. The existing `add-node --offer NAME` command remains supported. A held cluster cannot buy workers.
+
+```bash
+profile="$HOME/.config/cloudcluster/capacity.json"
+ccq cloud --config "$profile" spawn --key extra-001
+ccq cloud --config "$profile" spawn --key extra-001 --execute
+ccq cloud --config "$profile" changes
+```
+
+The first command previews the request. The second needs an approved live profile with `allow_changes` enabled. Reuse the same key and offer when retrying. The key is recorded with the change before any purchase. A repeated key returns the original worker state, including retirement. An unresolved request blocks changes until reviewed. To request another worker use a new key. An omitted key creates an independent request each time. A worker starts held until it reports a matching instance ID and clears the health checks.
+
+## Retire idle workers automatically
+
+Choose an interval and optional worker floors in the private profile. This example permits scale-down to zero after 30 idle minutes.
+
+```json
+{
+  "idle_action": "remove",
+  "idle_grace_seconds": 1800,
+  "min_nodes": 0,
+  "min_idle_nodes": 0
+}
+```
+
+* `reap` previews or retires at most one eligible worker. It never buys capacity. `sync` can also buy a worker when demand warrants it. Use one timer per pool.
+* The idle clock starts at admission and restarts after a reboot, a reported busy child, pending returns or a completed attempt. Reports must be fresh, and a worker must have checked in since its last result. CloudCluster checks its own assignments and worker signals. Other users' jobs cannot be inferred from those signals, so use only dedicated, exclusively managed workers.
+* `min_nodes` protects a total pool size. `min_idle_nodes` keeps that many eligible idle workers ready. Neither floor triggers purchases. Retirement prefers the highest hourly compute cost. A cluster drain, outstanding change, unjoined VM, identity mismatch, stale report, compatible demand, active or uncertain attempt, attached data disk, failure hold or maintenance restriction can block removal.
+* Set `idle_action` to `keep` to disable automatic removal. For older profiles without this setting, only `sync --retire-idle` opts in. Use a positive whole number of seconds for the grace period. Review `plan` for candidates and `reap` for the actual decision.
+* The shipped timers retain boot disks. Retained storage remains billable and counts toward the disk limits. A higher worker floor or a shorter idle interval can cost more when startup or retained volumes are expensive. Use `--delete-boot` only for explicitly disposable workers after separately verifying retention.
+
+To use an idle-only timer on a Linux coordinator, first preview `ccq cloud --config "$profile" reap`. Put the approved profile at the path in [ccq-idle.service](../examples/ccq-idle.service). Verify the CLI and cloud account are available to the user manager. From a checkout, install the units after reviewing them.
+
+```bash
+mkdir -p "$HOME/.config/systemd/user"
+cp examples/ccq-idle.service examples/ccq-idle.timer "$HOME/.config/systemd/user/"
+systemctl --user daemon-reload
+systemctl --user enable --now ccq-idle.timer
+systemctl --user list-timers ccq-idle.timer
+```
+
+The [timer](../examples/ccq-idle.timer) checks about once per minute. Use `systemctl --user disable --now ccq-idle.timer` to stop future checks. For both purchasing and retirement use the separate elastic timer below. No installer enables either timer.
+
+## Preview a GCP pool before enabling changes
 
 Planning follows the [same task scores as dispatch](priority.md), including per-task adjustments inside an array. All tasks in the array share its concurrency limit. A worker emptying for scheduled maintenance contributes no new slots while its temporary drain is in effect.
 
@@ -41,7 +94,7 @@ ccq cloud --config "$profile" sync
 Set `allow_changes` to true only on an approved profile. Each mutation also requires `--execute` and a live inventory. An inventory file is never accepted for mutations. Run the commands below only on a dedicated pool after reviewing their previews.
 
 ```bash
-ccq cloud --config "$profile" sync --execute --retire-idle
+ccq cloud --config "$profile" sync --execute
 ccq cloud --config "$profile" changes
 ```
 
@@ -49,9 +102,9 @@ Each sync can add one worker or retire one eligible worker. It waits for a new w
 
 For a specific offer, use `ccq cloud --config "$profile" add-node --offer small`. To remove a worker, first drain that node and verify all external users, results and storage. Use `ccq cloud --config "$profile" remove-node --node NAME --instance-id ID` with the exact inventory values. Append `--execute` after review.
 
-Automatic retirement requires explicit `--retire-idle`, no matching demand, a fresh healthy heartbeat, no unresolved work, no manual hold or maintenance, no attached data disks, and the configured `idle_grace_seconds`. The node is held again before removal. The adapter [retains disks by default](https://docs.cloud.google.com/sdk/gcloud/reference/compute/instances/delete). Only a boot disk created with `disposable_boot` set to true can be deleted with `--delete-boot`. Use this only when every needed log, checkpoint and result is safely retained elsewhere.
+The node is held again before removal. The GCP adapter [retains disks by default](https://docs.cloud.google.com/sdk/gcloud/reference/compute/instances/delete). Only a boot disk created with `disposable_boot` set to true can be deleted with `--delete-boot`. Use this only when every needed log, checkpoint and result is safely retained elsewhere.
 
-## Manage persistent storage
+## Manage GCP data disks
 
 Drain the target worker and verify it is idle. Use live names and numeric IDs. The examples are previews. Appending `--execute` applies a change.
 

@@ -1,0 +1,10 @@
+[Unit]
+Description=Retire at most one unused CloudCluster worker without buying compute
+After=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+# Enable only with an approved dedicated worker pool. Retains boot volumes.
+ExecStart=%h/.local/bin/ccq cloud --config %h/.config/cloudcluster/capacity.json reap --execute
+TimeoutStartSec=30min

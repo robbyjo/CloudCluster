@@ -13,6 +13,8 @@ PROFILE = ROOT / ".ccq/connection.json"
 def bundle():
     paths = ["cloudcluster/*.py", "tests/test_*.py", "docs/*.md", "examples/*.sh",
              "examples/*.service", "examples/*.timer", "examples/gcp-capacity.json",
+             "examples/aws-capacity.json", "examples/azure-capacity.json", "examples/oci-capacity.json",
+             "tools/install.py", "tools/remote.py", "tools/ccq",
              "examples/empty-inventory.json", "README.md", "pyproject.toml", "LICENSE"]
     files = {f.relative_to(ROOT).as_posix(): f.read_text(encoding="utf-8")
              for pattern in paths for f in ROOT.glob(pattern)}
@@ -32,10 +34,12 @@ def connection(profile):
 def remote(profile, argv):
     plink = connection(profile)
     stdin = b""
-    if argv in (["install"], ["install", "--test-first"]):
+    if argv in (["install"], ["install", "--test-first"], ["install", "--stage-only"]):
         installer = (ROOT / "tools/install.py").read_text(encoding="utf-8")
         cmd = shlex.join(["/usr/bin/python3", "-I", "-B", "-c", installer, *argv[1:]])
         stdin = json.dumps(bundle(), sort_keys=True).encode()
+    elif argv and argv[0] == "install":
+        raise ValueError("Use install, install --test-first or install --stage-only")
     else:
         if argv and argv[0] == "submit" and "--help" not in argv:
             if len(argv) < 2:

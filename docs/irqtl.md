@@ -112,6 +112,35 @@ independent of CloudCluster admission controls. Keep the existing dispatchers
 in charge of their queues. Do not point a second worker at their active runs,
 reuse working directories or resubmit an analysis because a monitor is stale.
 
+## Stage a worker without activating it
+
+Arrange an installation window with the fleet owner for each physical worker.
+Confirm the pinned SSH host key, cloud instance ID, private home and free
+space. Use a low-priority process on an approved host. For a Windows client
+whose pinned profile targets that worker, run
+`py -3 -B tools/remote.py install --stage-only`. A profile pointing to the
+coordinator stages only on the coordinator. For a private worker behind the
+coordinator use the site's verified second hop and the same installer with
+`--stage-only`, passing the checksummed release payload over standard input.
+
+Staging writes the versioned release under
+`~/.local/share/cloudcluster/releases/`, verifies its manifest and checks
+the version. It leaves `~/.local/bin/ccq`, the service manager, the worker
+spool and the coordinator queue untouched. Repeating the same stage checks
+the existing files. Keep the previous active release available.
+
+Before activation the project owner must exclude the physical host and all
+its lanes from both dispatchers and supervised retries. Check that running
+attempts and returns have finished and no other scheduler can refill it.
+Empty slots, a static ledger and low utilization alone cannot establish release.
+Verify a supported persistent spool, site capacity and the worker's private
+SSH route back to the coordinator. Qualify the staged release with
+`install --test-first` and a disposable queue on an available worker.
+Register the existing worker with the agreed limits and leave its node
+hold in place. Confirm the expected identity, boot and health on a held
+poll before authorizing any production launch. Manually enrolled irQTL
+workers never become disposable managed VMs by registration.
+
 ## Coordinating an upgrade
 
 CloudCluster [maintenance tickets](maintenance.md) govern enrolled workers only. The irQTL dispatchers must independently preserve ownership of in-flight jobs, verify returned results and authorize any change to their holds. A CloudCluster ticket cannot establish readiness to reboot a shared machine.

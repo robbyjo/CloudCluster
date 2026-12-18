@@ -5,7 +5,7 @@ from pathlib import Path
 import secrets
 import time
 
-from . import capacity, cloud_gcp, fleet, maintenance, storage
+from . import capacity, cloud_gcp, fleet, maintenance, spec, storage
 from .queue import encode
 
 
@@ -21,14 +21,19 @@ def arguments(sub):
     r.add_argument("id", type=int)
     r.add_argument("--confirm-checked", required=True, action="store_true")
     r.add_argument("--reason", required=True)
-    for command in ("sync", "add-node", "remove-node", "disk"):
-        r = actions.add_parser(command, allow_abbrev=False)
+    commands = {"sync": "Apply one demand-driven change", "add-node": "Request a specific offer",
+                "spawn": "Request one worker, defaulting to the cheapest standard offer",
+                "reap": "Retire one idle managed worker without buying capacity",
+                "remove-node": "Remove one specifically drained managed worker", "disk": "Manage GCP data disks"}
+    for command, help_text in commands.items():
+        r = actions.add_parser(command, allow_abbrev=False, help=help_text)
         r.add_argument("--execute", action="store_true", help="Apply one change against current inventory")
         if command == "sync":
             r.add_argument("--retire-idle", action="store_true")
-        if command == "add-node":
-            r.add_argument("--offer", required=True)
-        if command in ("remove-node", "sync"):
+        if command in ("add-node", "spawn"):
+            r.add_argument("--offer", required=command == "add-node", type=spec._label)
+            r.add_argument("--key", type=spec._key, help="Idempotency key scoped to this pool")
+        if command in ("remove-node", "sync", "reap"):
             r.add_argument("--delete-boot", action="store_true", help="Only for disposable boot disks")
         if command == "remove-node":
             r.add_argument("--node", required=True)
@@ -45,7 +50,59 @@ def arguments(sub):
 
 
 def _scope(cfg):
-    return encode([cfg[k] for k in ("project", "zone", "prefix")])
+    scope = [cfg[k] for k in ("project", "zone", "prefix")]
+    # Preserve the exact original GCP identity for existing deployments.
+    if cfg["provider"] != "gcp":
+        scope.extend([cfg["provider"], cfg["region"]])
+        if cfg["provider"] == "azure":
+            scope.append(cfg["resource_group"])
+    return encode(scope)
+
+
+def _provider(cfg):
+    kind = cfg["provider"]
+    if kind == "gcp":
+        return cloud_gcp.GCP(cfg["project"], cfg["zone"], cfg["prefix"])
+    if kind == "aws":
+        from .cloud_aws import AWS
+        return AWS(cfg)
+    if kind == "azure":
+        from .cloud_azure import Azure
+        return Azure(cfg)
+    if kind == "oci":
+        from .cloud_oci import OCI
+        return OCI(cfg)
+    raise ValueError("Expected provider gcp, aws, azure or oci")
+
+
+def _idle_policy(cfg):
+    action = cfg.get("idle_action", "keep")
+    if action not in ("keep", "remove"):
+        raise ValueError("Expected idle_action keep or remove")
+    if action == "remove" or "idle_grace_seconds" in cfg:
+        capacity._number(cfg.get("idle_grace_seconds"), "idle_grace_seconds", integer=True, positive=True)
+    floor = capacity._number(cfg.get("min_nodes", 0), "min_nodes", integer=True)
+    warm = capacity._number(cfg.get("min_idle_nodes", 0), "min_idle_nodes", integer=True)
+    if max(floor, warm) > capacity._number(cfg["max_nodes"], "max_nodes", integer=True):
+        raise ValueError("Minimum worker counts cannot exceed max_nodes")
+    return action, floor, warm
+
+
+def _replay(q, cfg, a):
+    if not getattr(a, "key", None):
+        return None
+    row = q.sql("""SELECT r.selector,c.id,c.node,c.closed,b.state FROM cloud_requests r
+                   JOIN cloud_changes c ON c.id=r.change_id
+                   LEFT JOIN cloud_bindings b ON b.node=c.node
+                   WHERE r.scope=? AND r.request_key=?""", (_scope(cfg), a.key)).fetchone()
+    if not row:
+        return None
+    if row["selector"] != (a.offer or ""):
+        raise ValueError("Cloud request key already used with another offer")
+    if row["closed"] is None:
+        raise ValueError(f"Reconcile cloud change #{row['id']} first")
+    return dict(action="add-node", duplicate=True, executed=False, node=row["node"],
+                change=row["id"], state=row["state"] or "RECONCILED_WITHOUT_WORKER")
 
 
 def _binding(q, cfg, vm):
@@ -57,10 +114,11 @@ def _binding(q, cfg, vm):
 
 
 def _snapshot(q, cfg, inventory):
+    action, floor, warm = _idle_policy(cfg)
     offers = {o["name"]: o for o in cfg["offers"]}
     shapes = capacity._offers(cfg)
     current = Fraction()
-    joining, managed, workers = [], {}, {}
+    joining, managed, workers, prices = [], {}, {}, {}
     for vm in inventory["workers"]:
         name = vm["name"]
         bound = _binding(q, cfg, vm)
@@ -70,13 +128,16 @@ def _snapshot(q, cfg, inventory):
         if vm["machine_type"] != offer["machine_type"] or vm["spot"] != offer.get("spot", False):
             raise ValueError("Cloud worker has changed shape or pricing model")
         workers[name] = vm
-        current += max(Fraction(str(bound["hourly_usd"])), shapes[bound["offer"]][0])
+        prices[name] = max(Fraction(str(bound["hourly_usd"])), shapes[bound["offer"]][0])
+        current += prices[name]
         if bound["state"] == "JOINING" or vm["status"] != "RUNNING":
             joining.append(name)
         elif (not vm["protected"] and vm["attached"] == [vm["boot_disk"]]
               and not q.one("SELECT hold FROM nodes WHERE name=?", name)[0]
               and not q.sql("SELECT 1 FROM update_plans WHERE target=? AND enabled=1", (name,)).fetchone()):
-            managed[name] = dict(idle_since=bound["joined"])
+            quiet = fleet.idle_since(q, name)
+            if quiet is not None and bound["joined"] is not None:
+                managed[name] = dict(idle_since=max(quiet, bound["joined"]))
     known = {r[0] for r in q.sql("SELECT node FROM cloud_bindings WHERE scope=? AND state<>'RETIRED'",
                                 (_scope(cfg),))}
     if known != set(workers):
@@ -112,16 +173,28 @@ def _snapshot(q, cfg, inventory):
             if not count:
                 raise
             count = min(count // 2, sum(item["count"] for item in plan["deploy"]) - 1)
+    # Keep the least expensive eligible nodes warm. A protected, held or
+    # disconnected VM cannot count toward a reserve of ready idle workers.
+    candidates = sorted(plan["decommission"], key=lambda row: (-prices[row["node"]], row["node"]))
+    count = max(0, min(len(candidates) - warm, len(workers) - floor))
+    plan["decommission"] = [] if joining or fleet.pending(q) else candidates[:count]
+    for candidate in plan["decommission"]:
+        candidate["hourly_usd"] = float(prices[candidate["node"]])
     plan.update(usage, managed_count=len(workers), current_hourly_usd=float(current),
+                provider=cfg["provider"], idle_action=action, min_nodes=floor, min_idle_nodes=warm,
+                idle_grace_seconds=cfg.get("idle_grace_seconds"),
                 awaiting_workers=joining, outstanding_change=bool(fleet.pending(q)))
-    return plan, workers, offers, shapes, available, can_add
+    return plan, workers, offers, shapes, available, can_add, fitting
 
 
 def _retire(q, vm, a):
     name = vm["name"]
     info = maintenance.host_info(q, name)
+    finished = q.one("SELECT max(finished) FROM attempts WHERE node=?", name)[0]
     if (vm["status"] != "RUNNING" or vm["protected"] or vm["attached"] != [vm["boot_disk"]]
             or maintenance.check_host(q, name, info) or info["pending"] != 0
+            or fleet.idle_since(q, name) is None
+            or (finished is not None and info["seen"] < finished)
             or maintenance.active(q, name) or maintenance.shared_hold(q, name)
             or q.active(name) or q.sql("SELECT 1 FROM attempts WHERE node=? AND finished IS NULL",
                                        (name,)).fetchone()):
@@ -149,16 +222,23 @@ def _choose(q, a, cfg, inventory, provider):
         if a.execute and preview["requirements"]:
             raise ValueError("Missing confirmation: " + ", ".join(preview["requirements"]))
         return preview, options
-    plan, workers, offers, shapes, available, can_add = _snapshot(q, cfg, inventory)
+    plan, workers, offers, shapes, available, can_add, fitting = _snapshot(q, cfg, inventory)
     if a.action == "plan":
         return plan, None
-    if a.action == "sync":
-        if plan["deploy"]:
+    if a.action in ("sync", "reap"):
+        retiring = plan["idle_action"] == "remove" or (a.action == "sync" and a.retire_idle
+                                                      and "idle_action" not in cfg)
+        if a.action == "sync" and plan["deploy"]:
             offer = plan["deploy"][0]["offer"]
-        elif a.retire_idle and plan["decommission"] and not plan["awaiting_workers"]:
-            node = plan["decommission"][0]["node"]
-            return _retire(q, workers[node], a), None
+        elif retiring and plan["decommission"]:
+            target = plan["decommission"][0]
+            retiring_vm = _retire(q, workers[target["node"]], a)
+            retiring_vm.update(hourly_usd=target["hourly_usd"], idle_grace_seconds=plan["idle_grace_seconds"])
+            return retiring_vm, None
         else:
+            if a.action == "reap":
+                return dict(action="none", idle_action=plan["idle_action"],
+                            idle_grace_seconds=plan["idle_grace_seconds"], cluster_held=plan["cluster_held"]), None
             return dict(action="none", plan=plan), None
     elif a.action == "remove-node":
         if a.node not in workers:
@@ -166,6 +246,18 @@ def _choose(q, a, cfg, inventory, provider):
         return _retire(q, workers[a.node], a), None
     else:
         offer = a.offer
+        if not offer:
+            # Compare estimated hourly compute plus a 730-hour amortized
+            # boot month. Interruptible offers require an explicit choice.
+            kind = storage.BOOT_TYPES[cfg["provider"]]
+            if kind not in cfg["storage_rates"]:
+                raise ValueError("Missing boot storage price for " + kind)
+            rate = Fraction(str(cfg["storage_rates"][kind]))
+            feasible = [(shapes[o["name"]][0] + o["boot_gb"] * rate / 730, o["name"])
+                        for o in fitting if not o.get("spot") and shapes[o["name"]][0] <= available]
+            if not feasible:
+                raise ValueError("No standard offer fits the compute and boot storage budgets")
+            offer = min(feasible)[1]
     if offer not in shapes or not can_add or shapes[offer][0] > available:
         raise ValueError("No eligible offer or capacity budget. Check holds, prices and joining workers.")
     item = offers[offer]
@@ -176,8 +268,9 @@ def _choose(q, a, cfg, inventory, provider):
     if q.sql("SELECT 1 FROM nodes WHERE name=?", (name,)).fetchone():
         raise ValueError("Worker name collision")
     price, spot, resources = shapes[offer]
-    conf = dict(resources, zone=cfg["zone"], provider="gcp")
+    conf = dict(resources, zone=cfg["zone"], provider=cfg["provider"])
     return dict(action="add-node", node=name, offer=offer, hourly_usd=float(price), spot=spot,
+                provider=cfg["provider"], zone=cfg["zone"],
                 after=after, machine_type=item["machine_type"], image=item["image"],
                 boot_gb=item["boot_gb"], disposable_boot=item.get("disposable_boot", False)), conf
 
@@ -193,11 +286,16 @@ def _apply(q, cfg, provider, inventory, change, plan, options):
     if action == "add-node":
         result = provider.create_worker(node, plan["machine_type"], plan["image"], plan["boot_gb"],
                                         spot=plan["spot"], disposable_boot=plan["disposable_boot"])
-        if result["name"] != node or result["spot"] != plan["spot"]:
+        if (result["name"] != node or result["spot"] != plan["spot"]
+                or result["machine_type"] != plan["machine_type"] or result["boot_gb"] != plan["boot_gb"]
+                or result["disposable_boot"] is not plan["disposable_boot"]
+                or not result["instance_id"] or not result["boot_id"]):
             raise ValueError("Unexpected provider response")
     elif action == "remove-node":
         result = provider.remove_worker(node, plan["instance_id"], drained=True,
                                         delete_boot=plan["delete_boot"], expected_boot_id=plan["boot_id"])
+        if result.get("removed") is not True:
+            raise ValueError("Provider has not confirmed worker removal")
     else:
         result = storage.change(q, provider, inventory, cfg, execute=True, **options)
     with q.transaction():
@@ -246,14 +344,21 @@ def _reconcile(q, cfg, a, inventory):
 
 def run(q, a):
     cfg = json.loads(a.config.read_text(encoding="utf-8-sig"))
-    if cfg["provider"] != "gcp":
-        raise ValueError("Configure a supported cloud provider")
-    provider = cloud_gcp.GCP(cfg["project"], cfg["zone"], cfg["prefix"])
+    if not isinstance(cfg, dict):
+        raise ValueError("Expected a cloud profile object")
+    if a.action == "disk" and cfg["provider"] != "gcp":
+        raise ValueError("Standalone data disk changes require a GCP profile")
+    provider = _provider(cfg)
     write = getattr(a, "execute", False) or a.action == "reconcile"
     if write and a.inventory:
         raise ValueError("Execution requires fresh provider inventory")
     if a.action == "changes":
         return [dict(row) for row in q.sql("SELECT * FROM cloud_changes ORDER BY id DESC LIMIT 50")]
+    if a.action not in ("inventory", "reconcile", "disk"):
+        _idle_policy(cfg)
+        if cfg["provider"] != "gcp":
+            for offer in cfg["offers"]:
+                provider.validate_offer(offer)
     if write:
         if cfg.get("allow_changes") is not True:
             raise ValueError("Cloud changes disabled by profile")
@@ -262,6 +367,9 @@ def run(q, a):
     with (q.root / "cloud.lock").open("a+b") as lock:
         if write:
             fleet.exclusive(lock)
+        previous = _replay(q, cfg, a)
+        if previous:
+            return previous
         inventory = (json.loads(a.inventory.read_text(encoding="utf-8-sig"))
                      if a.inventory else provider.inventory())
         if a.action == "inventory":
@@ -284,6 +392,8 @@ def run(q, a):
             detail = encode(dict(scope=_scope(cfg), plan=plan, options=options))
             change = q.sql("INSERT INTO cloud_changes(action,node,detail,opened) VALUES(?,?,?,?)",
                            (action, node, detail, time.time())).lastrowid
+            if getattr(a, "key", None):
+                q.sql("INSERT INTO cloud_requests VALUES(?,?,?,?)", (_scope(cfg), a.key, a.offer or "", change))
             q.event("CLOUD_CHANGE", f"#{change} {action} {node or plan.get('disk')}")
         # Never hold the SQLite writer lock across provider operations.
         try:

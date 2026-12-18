@@ -6,9 +6,26 @@ mounts, formats, grows or inspects a guest filesystem.
 """
 from fractions import Fraction
 import json
+import re
 import time
 
 from . import cloud_gcp as gcp, maintenance
+
+# The compute adapters use one boot class each. Rates are operator supplied.
+BOOT_TYPES = {"gcp": "pd-balanced", "aws": "gp3", "azure": "StandardSSD_LRS", "oci": "balanced"}
+
+
+def _disk_identity(provider, value):
+    if provider == "gcp":
+        return gcp._id(value)
+    patterns = {
+        "aws": r"vol-(?:[0-9a-f]{8}|[0-9a-f]{17})",
+        "azure": r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}",
+        "oci": r"ocid1\.(?:bootvolume|volume)\.[a-zA-Z0-9_.-]+",
+    }
+    if provider not in patterns or not isinstance(value, str) or not re.fullmatch(patterns[provider], value):
+        raise ValueError("Expected an immutable disk ID for the configured provider")
+    return value
 
 
 def _price(value, field):
@@ -22,7 +39,7 @@ def _managed(name, prefix):
         raise ValueError("Expected a managed resource with the configured prefix")
 
 
-def _index(inventory, prefix, group, key):
+def _index(inventory, prefix, group, key, provider="gcp"):
     rows = inventory.get(group)
     if not isinstance(rows, list):
         raise ValueError(f"Missing {group} inventory")
@@ -30,7 +47,7 @@ def _index(inventory, prefix, group, key):
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError(f"Invalid {group} inventory")
-        name, resource_id = row.get("name"), gcp._id(row.get(key))
+        name, resource_id = row.get("name"), _disk_identity(provider, row.get(key))
         _managed(name, prefix)
         if name in items or resource_id in ids:
             raise ValueError(f"Duplicate {group} name or ID")
@@ -51,12 +68,14 @@ class _Budget:
             raise ValueError("Invalid max_storage_gb")
         self.budget = _price(config.get("max_storage_monthly_usd"), "max_storage_monthly_usd")
         rates = config.get("storage_rates")
-        if not isinstance(rates, dict) or not rates or not set(rates) <= set(gcp.DISK_TYPES):
+        provider = config.get("provider", "gcp")
+        allowed = gcp.DISK_TYPES if provider == "gcp" else (BOOT_TYPES.get(provider),)
+        if not isinstance(rates, dict) or not rates or not set(rates) <= set(allowed):
             raise ValueError("Set storage_rates for allowed persistent disk types")
         self.rates = {kind: _price(rate, "storage rate") for kind, rate in rates.items()}
         if not all(self.rates.values()):
             raise ValueError("Storage rates must be positive")
-        self.disks = _index(inventory, self.prefix, "disks", "disk_id")
+        self.disks = _index(inventory, self.prefix, "disks", "disk_id", provider)
         self.gb, self.monthly = 0, Fraction()
         for volume in self.disks.values():
             size = gcp._size(volume.get("size_gb"))
@@ -85,11 +104,12 @@ def usage(inventory, config):
     return _Budget(inventory, config).totals()
 
 
-def check_growth(inventory, config, size_gb, disk_type="pd-balanced"):
+def check_growth(inventory, config, size_gb, disk_type=None):
     """Check aggregate growth, including boot storage for multiple new workers."""
     if type(size_gb) is not int or not 0 <= size_gb < 2**63:
         raise ValueError("Expected nonnegative aggregate storage growth in GB")
-    return _Budget(inventory, config).totals(size_gb, disk_type)
+    kind = BOOT_TYPES[config.get("provider", "gcp")] if disk_type is None else disk_type
+    return _Budget(inventory, config).totals(size_gb, kind)
 
 
 def _idle(q, node, workers):

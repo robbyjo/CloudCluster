@@ -165,7 +165,7 @@ def _idle(q, row, managed, grace, now):
                         FROM attempts WHERE node=?""", name)
     # A delayed inventory update cannot make a newly finished node look idle.
     since = max(managed[name]["idle_since"], activity[0] or 0)
-    return activity[1] == 0 and now - since >= grace
+    return activity[1] == 0 and info["seen"] >= (activity[0] or 0) and now - since >= grace
 
 
 def _snapshot(q, offers, managed, grace):

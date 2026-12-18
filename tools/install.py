@@ -20,22 +20,25 @@ def qualify(release):
                        env=env, cwd=release, check=True)
 
 
-def install(source, home, *, test_first=False):
+def install(source, home, *, test_first=False, stage_only=False):
     os.umask(0o077)
     if sys.platform != "linux" or sys.version_info < (3, 11):
         raise SystemExit("Linux with Python 3.11 or newer is required")
     release_root = home / ".local/share/cloudcluster/releases"
     entry = home / ".local/bin/ccq"
-    if entry.is_symlink():
+    if release_root.resolve() != release_root:
+        raise SystemExit("CloudCluster release directory must be private and direct")
+    if not stage_only and entry.is_symlink():
         if entry.resolve().parent.parent != release_root or entry.resolve().name != "ccq":
             raise SystemExit("Another ccq link is already installed")
-    elif entry.exists():
+    elif not stage_only and entry.exists():
         raise SystemExit("An unrelated ccq command is already installed")
     manifest = {name: hashlib.sha256(data.encode()).hexdigest() for name, data in source.items()}
     checksums = json.dumps(manifest, sort_keys=True, indent=2)
     release = release_root / hashlib.sha256(checksums.encode()).hexdigest()[:20]
     release_root.mkdir(parents=True, exist_ok=True)
-    entry.parent.mkdir(parents=True, exist_ok=True)
+    if release.resolve() != release:
+        raise SystemExit("Unexpected release directory link")
     if not release.exists():
         stage = Path(tempfile.mkdtemp(prefix=".stage-", dir=release_root))
         try:
@@ -52,13 +55,19 @@ def install(source, home, *, test_first=False):
             if stage.exists():
                 shutil.rmtree(stage)
     for name, checksum in manifest.items():
-        if hashlib.sha256((release / name).read_bytes()).hexdigest() != checksum:
+        path = release / name
+        if path.resolve() != path or hashlib.sha256(path.read_bytes()).hexdigest() != checksum:
             raise ValueError("Installed release failed integrity check")
     if (release / "MANIFEST.json").read_text() != checksums:
         raise ValueError("Inconsistent installed manifest")
     version = subprocess.check_output([release / "ccq", "--version"], text=True).strip()
     if test_first:
         qualify(release)
+    if stage_only:
+        print(json.dumps(dict(version=version, staged=True, activated=False,
+                              release=str(release), files=len(source))))
+        return
+    entry.parent.mkdir(parents=True, exist_ok=True)
     link = entry.with_name(".ccq-" + str(os.getpid()))
     link.symlink_to(release / "ccq")
     try:
@@ -69,4 +78,7 @@ def install(source, home, *, test_first=False):
 
 
 if __name__ == "__main__":
-    install(json.load(sys.stdin), Path.home(), test_first=sys.argv[1:] == ["--test-first"])
+    if sys.argv[1:] not in ([], ["--test-first"], ["--stage-only"]):
+        raise SystemExit("Use --test-first or --stage-only")
+    install(json.load(sys.stdin), Path.home(), test_first="--test-first" in sys.argv,
+            stage_only="--stage-only" in sys.argv)

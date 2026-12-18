@@ -79,7 +79,7 @@ class Queue:
             self.db.executescript(maintenance.SCHEMA)
         if not self.sql("SELECT 1 FROM sqlite_master WHERE name='update_plans'").fetchone():
             self.db.executescript(automatic.SCHEMA)
-        if not self.sql("SELECT 1 FROM sqlite_master WHERE name='cloud_serial'").fetchone():
+        if not self.sql("SELECT 1 FROM sqlite_master WHERE name='cloud_idle'").fetchone():
             self.db.executescript(fleet.SCHEMA)
         if not self.sql("SELECT 1 FROM sqlite_master WHERE name='priority_policy'").fetchone():
             self.db.executescript(scoring.SCHEMA)

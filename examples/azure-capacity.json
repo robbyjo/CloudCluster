@@ -1,0 +1,43 @@
+{
+  "provider": "azure",
+  "project": "11111111-1111-4111-8111-111111111111",
+  "region": "eastus",
+  "zone": "1",
+  "resource_group": "ccq-demo-workers",
+  "prefix": "ccq-azure-demo",
+  "subnet_id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/network/providers/Microsoft.Network/virtualNetworks/private/subnets/workers",
+  "network_security_group_id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/network/providers/Microsoft.Network/networkSecurityGroups/workers",
+  "private_nics": {
+    "ccq-azure-demo-nic-1": "22222222-2222-4222-8222-222222222222",
+    "ccq-azure-demo-nic-2": "33333333-3333-4333-8333-333333333333"
+  },
+  "allow_changes": false,
+  "min_nodes": 0,
+  "min_idle_nodes": 0,
+  "max_nodes": 2,
+  "max_new_nodes": 1,
+  "max_hourly_usd": 0.4,
+  "idle_grace_seconds": 1800,
+  "idle_action": "remove",
+  "max_storage_gb": 192,
+  "max_storage_monthly_usd": 20,
+  "storage_rates": {"StandardSSD_LRS": 0.10},
+  "offers": [
+    {
+      "name": "small",
+      "machine_type": "Standard_D2s_v5",
+      "image": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/images/providers/Microsoft.Compute/galleries/privateGallery/images/linuxworker/versions/1.0.0",
+      "boot_gb": 32,
+      "disposable_boot": false,
+      "hourly_usd": 0.20,
+      "capacity": {
+        "slots": 2,
+        "cpus": 2,
+        "memory_mb": 6144,
+        "scratch_mb": 4096,
+        "reserve_mb": 2048,
+        "projects": ["demo"]
+      }
+    }
+  ]
+}

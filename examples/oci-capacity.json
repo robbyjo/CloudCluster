@@ -1,0 +1,40 @@
+{
+  "provider": "oci",
+  "project": "ocid1.compartment.oc1..replacewithcompartment",
+  "zone": "EXAM:US-ASHBURN-AD-1",
+  "region": "us-ashburn-1",
+  "subnet_id": "ocid1.subnet.oc1.iad.replacewithprivatesubnet",
+  "prefix": "ccq-oci-demo",
+  "allow_changes": false,
+  "max_nodes": 4,
+  "max_new_nodes": 2,
+  "max_hourly_usd": 0.4,
+  "min_nodes": 0,
+  "min_idle_nodes": 0,
+  "idle_grace_seconds": 1800,
+  "idle_action": "remove",
+  "max_storage_gb": 400,
+  "max_storage_monthly_usd": 40,
+  "storage_rates": {"balanced": 0.1},
+  "shape_config": {
+    "VM.Standard.E4.Flex": {"ocpus": 1, "memory_in_gbs": 8}
+  },
+  "offers": [
+    {
+      "name": "small",
+      "machine_type": "VM.Standard.E4.Flex",
+      "image": "ocid1.image.oc1.iad.replacewithprivateimage",
+      "boot_gb": 64,
+      "disposable_boot": false,
+      "hourly_usd": 0.09,
+      "capacity": {
+        "slots": 2,
+        "cpus": 2,
+        "memory_mb": 6144,
+        "scratch_mb": 4096,
+        "reserve_mb": 2048,
+        "projects": ["demo"]
+      }
+    }
+  ]
+}
