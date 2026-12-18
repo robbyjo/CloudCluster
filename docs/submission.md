@@ -42,7 +42,8 @@ from both sources accumulate.
 | `-t`, `--time` | Positive wall time per attempt in whole minutes or `HH:MM:SS`. Defaults to one hour. |
 | `-a`, `--array` | Up to 10,000 unique nonnegative indices. `0,3-9:2%2` selects 0, 3, 5, 7 and 9 with a concurrency limit of 2. A single job has index 0. |
 | `--after 12,17` or `-d` / `--dependency afterok:12:17` | Wait for every listed dependency to succeed. |
-| `--priority` | Integer with higher values scheduled first. Defaults to 0. |
+| `--priority` | Base priority. Higher values run first, default 0. |
+| `--nice` | [Queue score](priority.md) adjustment from −20 to 19, default 0. A negative value raises priority. |
 | `--retries` | Additional attempts allowed, 0 to 100. Defaults to 0. Only retry work that is safe to repeat. |
 | `--key` | Optional idempotency key. Reuse it when resending the same submission after a lost connection. |
 | `--env NAME=value` | Explicit variable. Up to 128 distinct names and 64 KiB in total. Scheduler, shell startup and device variables are reserved. |

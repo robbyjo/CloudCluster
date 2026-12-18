@@ -4,6 +4,8 @@ CloudCluster can grow and shrink a dedicated GCP worker pool. It uses the existi
 
 ## Preview before enabling changes
 
+Planning follows the [same task scores as dispatch](priority.md), including per-task adjustments inside an array. All tasks in the array share its concurrency limit. A worker emptying for scheduled maintenance contributes no new slots while its temporary drain is in effect.
+
 Copy [the example](../examples/gcp-capacity.json) to a private file. The names and prices are **illustrative test values**. Replace them with a dedicated project, zone, prefix, a tested machine image and your actual rates. Use net hourly VM rates including your applicable discounts and hardware costs. Boot and data disk rates are separate monthly amounts per GB. The profile needs no credentials. The example disables cloud changes.
 
 From the source directory you can simulate an empty cloud inventory with the local queue. This reads queue demand without running gcloud. A drained cluster proposes no new workers.

@@ -11,7 +11,7 @@ import math
 import re
 import time
 
-from . import maintenance
+from . import automatic, maintenance, priority
 from .queue import FAILURE_LIMIT
 from .spec import LABEL
 
@@ -70,24 +70,31 @@ def _offers(config):
 def _demand(q):
     requests, counts = [], []
     pending = 0
-    rows = q.sql("""SELECT batch,priority,min(id) AS first,count(*) AS waiting
-                    FROM jobs WHERE status='PENDING' GROUP BY batch ORDER BY priority DESC,first""")
-    for row in rows:
-        batch = row["batch"]
-        n = row["waiting"]
+    available = {}
+    scores = priority.Scores(q)
+    for group in scores.groups():
+        batch = group.batch
+        n = group.waiting
         pending += n
-        spec = json.loads(q.one("SELECT spec FROM batches WHERE id=?", batch)[0])
-        if q.dependency(spec) != "READY":
-            continue
-        if spec["max_parallel"]:
-            busy = q.one("""SELECT count(*) FROM jobs WHERE batch=? AND
-                            status IN ('ASSIGNED','RUNNING','CANCELLING','UNKNOWN')""", batch)[0]
-            n = min(n, spec["max_parallel"] - busy)
+        spec = scores.resources(batch)
+        if batch not in available:
+            if q.dependency(spec) != "READY":
+                available[batch] = 0
+            elif spec["max_parallel"]:
+                busy = q.one("""SELECT count(*) FROM jobs WHERE batch=? AND
+                                status IN ('ASSIGNED','RUNNING','CANCELLING','UNKNOWN')""", batch)[0]
+                available[batch] = max(0, spec["max_parallel"] - busy)
+            else:
+                available[batch] = None
+        if available[batch] is not None:
+            n = min(n, available[batch])
+            available[batch] -= n
         if n > 0:
-            # Keep batch counts instead of expanding arrays or retaining scripts.
-            requests.append((batch, {k: spec[k] for k in (
-                "project", "partition", "cpus", "memory_mb", "scratch_mb", "gpus", "gpu_type",
-                "after", "max_parallel")}))
+            # Combine adjacent groups only. Another batch between them matters.
+            if requests and requests[-1][0] == batch:
+                counts[-1] += n
+                continue
+            requests.append((batch, spec))
             counts.append(n)
     return pending, requests, tuple(counts)
 
@@ -124,10 +131,12 @@ def _host(q, requests, cfg, name=None, free=None):
         devices, slots = cfg["gpu_ids"], cfg["slots"]
     else:
         resources, devices, slots = q.remaining(name, cfg, free)
-    compatible = []
+    compatible, fits = [], {}
     for i, (batch, spec) in enumerate(requests):
-        reasons, _ = q.constraints(batch, spec, name, cfg, resources, devices, slots)
-        if not reasons:
+        if batch not in fits:
+            reasons, _ = q.constraints(batch, spec, name, cfg, resources, devices, slots)
+            fits[batch] = not reasons
+        if fits[batch]:
             compatible.append((i, spec))
     return _Host(slots, resources | {"gpus": len(devices)}, compatible)
 
@@ -158,7 +167,7 @@ def _snapshot(q, offers, managed, grace):
     for row in q.sql("SELECT * FROM nodes ORDER BY name"):
         name = row["name"]
         if (row["seen"] is None or not -5 <= now - row["seen"] <= q.stale_seconds
-                or maintenance.shared_hold(q, name)):
+                or maintenance.shared_hold(q, name) or automatic.draining(q, name, now)):
             continue
         cfg = json.loads(row["config"])
         host = _host(q, requests, cfg, name, row["free_mb"])
@@ -168,7 +177,8 @@ def _snapshot(q, offers, managed, grace):
               and _idle(q, row, managed, grace, now)):
             retire.append({"node": name})
     # Consume specialized workers first, preserving general-purpose slots.
-    workers.sort(key=lambda h: (len(h.compatible), h.resources["gpus"], h.slots))
+    workers.sort(key=lambda h: (len({requests[i][0] for i, _ in h.compatible}),
+                                h.resources["gpus"], h.slots))
     choices = {name: _host(q, requests, cfg) for name, (_, _, cfg) in offers.items()}
     return pending, counts, workers, choices, retire, False
 

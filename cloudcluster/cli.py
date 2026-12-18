@@ -9,7 +9,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from . import __version__, automatic, cloud, irqtl, maintenance, spec, transfer, update, worker
+from . import __version__, automatic, cloud, irqtl, maintenance, priority, spec, transfer, update, worker
 from .queue import Queue, ACTIVE, FAILURE_LIMIT, STALE_SECONDS
 
 DEFAULT = Path.home() / ".local/state/cloudcluster"
@@ -30,6 +30,21 @@ def arguments(argv):
     q.add_argument("--project")
     q.add_argument("--batch", type=int)
     q.add_argument("--active", action="store_true")
+    q.add_argument("--sort", choices=("id", "priority"), default="id",
+                   help="List pending tasks by score first, or keep the default task ID order")
+    q = sub.add_parser("sprio", help="Show pending tasks in score order and explain the factors")
+    q.add_argument("job", type=int, nargs="?")
+    q.add_argument("--project")
+    q.add_argument("--batch", type=int)
+    q = sub.add_parser("renice", allow_abbrev=False, help="Change priority of pending tasks only")
+    q.add_argument("job", type=int)
+    q.add_argument("--batch", action="store_true", help="Treat ID as a batch and skip non-pending tasks")
+    q.add_argument("--nice", type=int, help="Absolute queue adjustment from -20 to 19, lower runs first")
+    q.add_argument("--priority", type=int, help="New base priority, higher runs first")
+    q = sub.add_parser("priority-policy", allow_abbrev=False, help="Inspect or set queue-wide age credit")
+    q.add_argument("--age-minutes", type=int, help="Minutes of waiting for each extra point")
+    q.add_argument("--age-cap", type=int, help="Maximum number of extra points")
+    q.add_argument("--disable-aging", action="store_true", help="Return to the default static priority")
     q = sub.add_parser("events", help="Recent transitions, newest first")
     q.add_argument("--limit", type=int, default=50)
     q = sub.add_parser("show", help="Inspect an immutable submission, attempts and receipts")
@@ -148,6 +163,8 @@ def nodes(q):
         health = "NEVER" if age is None else "STALE" if age > STALE_SECONDS or age < -5 else "ONLINE"
         resources, devices, slots = q.remaining(row["name"], cfg, row["free_mb"] or 0)
         node_hold = row["hold"] or maintenance.shared_hold(q, row["name"])
+        if not node_hold and automatic.draining(q, row["name"], time.time()):
+            node_hold = "Draining for scheduled update"
         hold = q.hold() or node_hold
         items.append(dict(node=row["name"], health=health, age_seconds=age, hold=node_hold,
                           cluster_hold=q.hold(), configured=cfg, observed_free_mb=row["free_mb"],
@@ -161,6 +178,7 @@ def nodes(q):
 def explain(q, job_id):
     job = show(q, job_id)
     answer = dict(job=job_id, status=job["status"], node=job["node"], detail=job["detail"])
+    answer.update({k: job[k] for k in ("priority", "nice", "age_points", "score")})
     if job["status"] != "PENDING":
         return answer
     answer.update(cluster_hold=q.hold(), workers={})
@@ -183,23 +201,41 @@ def explain(q, job_id):
 
 def listing(q, args):
     rows = []
-    for row in q.sql("""SELECT j.id,j.batch,j.idx,b.project,b.name,j.priority,j.status,j.attempt,
-                        j.node,j.detail,n.seen FROM jobs j JOIN batches b ON j.batch=b.id
-                        LEFT JOIN nodes n ON j.node=n.name ORDER BY j.id"""):
+    scores = priority.Scores(q)
+    ranked = args.command == "sprio"
+    query = """SELECT j.id,j.batch,j.idx,b.project,b.name,j.priority,j.status,j.attempt,
+               j.node,j.detail,n.seen,j.updated,coalesce(p.nice,0) AS nice,
+               coalesce(p.assigned_bonus,0) AS assigned_bonus FROM jobs j JOIN batches b ON j.batch=b.id
+               LEFT JOIN nodes n ON j.node=n.name LEFT JOIN task_priority p ON p.job=j.id"""
+    if ranked:
+        query += " WHERE j.status='PENDING'"
+    for row in q.sql(query + " ORDER BY j.id"):
+        if ranked and args.job is not None and row["id"] != args.job:
+            continue
         if args.project and row["project"] != args.project:
             continue
         if args.batch is not None and row["batch"] != args.batch:
             continue
-        if args.active and row["status"] not in (*ACTIVE, "PENDING"):
+        if not ranked and args.active and row["status"] not in (*ACTIVE, "PENDING"):
             continue
         data = dict(row)
+        data.update(scores.factors(row))
+        del data["assigned_bonus"], data["updated"]
         seen = data.pop("seen")
         if row["status"] in ACTIVE and seen and time.time()-seen > STALE_SECONDS:
             data["detail"] = "STALE heartbeat. Reservation retained."
         rows.append(data)
+    if ranked or args.sort == "priority":
+        rows.sort(key=lambda r: (0, -r["score"], r["id"]) if r["status"] == "PENDING" else (1, 0, r["id"]))
+    cols = ["id", "batch", "idx", "project", "name", "priority", "nice", "age_points", "score"]
+    if ranked:
+        if args.job is not None and not rows:
+            raise ValueError("No pending task matching that ID and filters")
+        rows = [{k: r[k] for k in cols} for r in rows]
+    else:
+        cols.extend(["status", "attempt", "node", "detail"])
     if args.json:
         return rows
-    cols = ["id", "batch", "idx", "project", "name", "priority", "status", "attempt", "node", "detail"]
     table = [[k.upper() for k in cols]] + [[str(r[k]) if r[k] is not None else "-" for k in cols] for r in rows]
     widths = [max(map(len, col)) for col in zip(*table)]
     for row in table:
@@ -207,8 +243,11 @@ def listing(q, args):
 
 
 def show(q, job):
-    row = dict(q.one("""SELECT j.*,b.created,b.spec,b.digest FROM jobs j JOIN batches b ON
-                      b.id=j.batch WHERE j.id=?""", job))
+    row = dict(q.one("""SELECT j.*,b.created,b.spec,b.digest,coalesce(p.nice,0) AS nice,
+                      coalesce(p.assigned_bonus,0) AS assigned_bonus FROM jobs j JOIN batches b ON
+                      b.id=j.batch LEFT JOIN task_priority p ON p.job=j.id WHERE j.id=?""", job))
+    row.update(priority.Scores(q).factors(row))
+    del row["assigned_bonus"]
     row["spec"] = json.loads(row["spec"])
     row["attempts"] = []
     for r in q.sql("SELECT * FROM attempts WHERE job=? ORDER BY number", (job,)):
@@ -269,8 +308,16 @@ def operate(q, a):
             return dict(state=str(q.root), hold=q.hold())
         case "submit":
             return q.submit(a.spec)
-        case "queue":
+        case "queue" | "sprio":
             return listing(q, a)
+        case "renice":
+            return q.renice(a.job, nice=a.nice, priority=a.priority, batch=a.batch)
+        case "priority-policy":
+            if a.disable_aging:
+                if a.age_minutes is not None or a.age_cap is not None:
+                    raise ValueError("Specify age settings or --disable-aging")
+                return priority.policy(q, 0, 0)
+            return priority.policy(q, a.age_minutes, a.age_cap)
         case "register":
             keys = ("slots", "cpus", "memory_mb", "scratch_mb", "reserve_mb", "projects",
                     "provider", "zone", "gpu_type")

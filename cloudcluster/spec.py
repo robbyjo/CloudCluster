@@ -129,6 +129,8 @@ def _parser(header=False):
            help="wall time in whole minutes or HH:MM:SS")
     single("-a", "--array", type=_array, help="e.g. 0,3-9:2%%2")
     single("--priority", type=partial(_integer, low=-INT_MAX), help="higher runs first")
+    single("--nice", type=partial(_integer, low=-20, high=19),
+           help="queue score only (-20 to 19, default 0). Lower values run first")
     single("--retries", type=partial(_integer, low=0, high=100))
     single("--after", type=_after, metavar="ID[,ID...]")
     single("-d", "--dependency", dest="after", type=partial(_after, dependency=True),
@@ -214,6 +216,9 @@ def parse_submit(argv: list[str]) -> dict:
     entries = header.pop("env", []) + cli.pop("env", [])
     results = header.pop("result", []) + cli.pop("result", [])
     options = header | cli
+    # Explicit zero can override a header while preserving pre-nice submission digests.
+    if options.get("nice") == 0:
+        del options["nice"]
     name = "stdin" if filename == "-" else Path(filename).name
     name = re.sub(r"[^A-Za-z0-9._-]+", "-", name).lstrip("._-")[:128] or "job"
     gpus, kind = options.pop("gpu", (0, ""))

@@ -61,6 +61,12 @@ def _available(q, target, info):
     return not q.sql("SELECT 1 FROM maintenance WHERE target<>'' AND closed IS NULL").fetchone()
 
 
+def draining(q, node, now):
+    """The latest worker heartbeat reserved this node to empty for an update."""
+    return bool(q.sql("""SELECT 1 FROM update_plans WHERE target=? AND enabled=1
+                       AND draining_until>?""", (node, now)).fetchone())
+
+
 def defer_allocation(q, node, report):
     """Let one busy multi-slot worker empty without starving it behind new jobs.
 

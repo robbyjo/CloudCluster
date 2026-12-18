@@ -1,10 +1,12 @@
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from cloudcluster.cli import arguments
+from cloudcluster.queue import Queue, digest
 from cloudcluster.spec import MAX_SCRIPT, parse_submit
 
 
@@ -69,6 +71,42 @@ END
         self.assertEqual(spec["max_parallel"], 2)
         self.assertEqual(len(submit("-a0-9999")["indices"]), 10000)
 
+    def test_nice_cli_and_header_overrides(self):
+        for flags in (["--nice", "-20"], ["--nice=-20"]):
+            with self.subTest(flags=flags), patch("sys.stdin", StringIO("true\n")):
+                spec = arguments(["submit", "--priority", "7", *flags, "-"]).spec
+                self.assertEqual((spec["priority"], spec["nice"]), (7, -20))
+        script = "#SBATCH --nice -3 --priority=9\ntrue\n"
+        self.assertEqual(submit(script=script)["nice"], -3)
+        self.assertEqual(submit("--nice", "19", script=script)["nice"], 19)
+        zero = submit("--nice=0", script=script)
+        self.assertNotIn("nice", zero)
+        self.assertEqual(zero["priority"], 9)
+        self.assertEqual(zero["script"], script)
+
+    def test_nice_requires_a_single_bounded_integer(self):
+        for value in ("-21", "20", "1.5", "low", ""):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    submit("--nice=" + value)
+                with self.assertRaisesRegex(ValueError, "#SBATCH line 1"):
+                    submit(script=f"#SBATCH --nice={value}\ntrue\n")
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            submit("--nice=0", "--nice=-20")
+
+    def test_zero_nice_preserves_idempotency(self):
+        legacy = submit("--key", "original")
+        zero = submit("--key", "original", "--nice=0")
+        self.assertNotIn("nice", legacy)
+        self.assertEqual(digest(legacy), digest(zero))
+        with TemporaryDirectory() as tmp, closing(Queue(tmp, create=True)) as queue:
+            first = queue.submit(legacy)
+            replay = queue.submit(zero)
+            self.assertTrue(replay["duplicate"])
+            self.assertEqual(first["jobs"], replay["jobs"])
+            with self.assertRaisesRegex(ValueError, "different specification"):
+                queue.submit(submit("--key", "original", "--nice=1"))
+
     def test_reject_invalid_arrays_before_expansion(self):
         for value in ("", "1-2,2", "3-1", "4-9:0", "-1", "3,", "0-5%0", "1%1%2",
                       "1-10001", "0-2147483647", "1,1", "1-3:2,3"):
@@ -123,3 +161,7 @@ END
             parse_submit(["--help"])
         self.assertEqual(caught.exception.code, 0)
         self.assertIn("--array", output.getvalue())
+        help_text = " ".join(output.getvalue().split())
+        self.assertIn("--nice", help_text)
+        self.assertIn("queue score only (-20 to 19, default 0)", help_text)
+        self.assertIn("Lower values run first", help_text)

@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import automatic, fleet, maintenance
+from . import automatic, fleet, maintenance, priority as scoring
 
 ACTIVE = ("ASSIGNED", "RUNNING", "CANCELLING", "UNKNOWN")
 FINAL = ("SUCCEEDED", "FAILED", "TIMEOUT", "CANCELLED", "BLOCKED", "LOST")
@@ -80,6 +80,8 @@ class Queue:
             self.db.executescript(automatic.SCHEMA)
         if not self.sql("SELECT 1 FROM sqlite_master WHERE name='cloud_serial'").fetchone():
             self.db.executescript(fleet.SCHEMA)
+        if not self.sql("SELECT 1 FROM sqlite_master WHERE name='priority_policy'").fetchone():
+            self.db.executescript(scoring.SCHEMA)
 
     def close(self):
         self.db.close()
@@ -164,6 +166,11 @@ class Queue:
             self.event("RESET_FAILURES", f"{node} {project} {partition}")
 
     def submit(self, spec):
+        nice = spec.get("nice", 0)
+        scoring.validate(spec["priority"], nice)
+        if not nice and "nice" in spec:
+            spec = dict(spec)
+            del spec["nice"]
         key = spec["key"] or None
         fingerprint = digest(spec)
         with self.transaction():
@@ -184,6 +191,9 @@ class Queue:
                                 VALUES(?,?,?,'PENDING',?,?)""",
                                 ((batch+i, batch, index, spec["priority"], now)
                                  for i, index in enumerate(spec["indices"])))
+            if nice:
+                self.sql("INSERT INTO task_priority(job,nice) SELECT id,? FROM jobs WHERE batch=?",
+                         (nice, batch))
             self.event("SUBMIT", fingerprint, batch)
             if self.dependency(spec) == "BLOCKED":
                 self.block_dependents()
@@ -192,6 +202,9 @@ class Queue:
     def submission(self, batch, duplicate):
         ids = [r[0] for r in self.sql("SELECT id FROM jobs WHERE batch=? ORDER BY id", (batch,))]
         return dict(batch=batch, jobs=ids, duplicate=duplicate)
+
+    def renice(self, job, *, nice=None, priority=None, batch=False):
+        return scoring.renice(self, job, nice=nice, priority=priority, batch=batch)
 
     def dependency(self, spec):
         waiting = False
@@ -213,7 +226,10 @@ class Queue:
 
     def active(self, node):
         return list(self.sql("""SELECT j.*,b.spec FROM jobs j JOIN batches b ON b.id=j.batch
-                     WHERE node=? AND status IN ('ASSIGNED','RUNNING','CANCELLING','UNKNOWN')""", (node,)))
+                     LEFT JOIN task_priority p ON p.job=j.id
+                     WHERE j.node=? AND j.status IN ('ASSIGNED','RUNNING','CANCELLING','UNKNOWN')
+                     ORDER BY j.status, j.priority-coalesce(p.nice,0)+coalesce(p.assigned_bonus,0) DESC,
+                              j.id""", (node,)))
 
     def cancel(self, job, batch=False):
         with self.transaction():
@@ -291,19 +307,19 @@ class Queue:
         remaining, devices, slots = self.remaining(node, cfg, free)
         if slots <= 0:
             return
-        # Backfill small jobs in priority/FIFO order, checking each batch only once.
-        candidates = list(self.sql("""SELECT batch,priority,min(id) first_job FROM jobs
-                                  WHERE status='PENDING' GROUP BY batch
-                                  ORDER BY priority DESC, first_job"""))
-        for row in candidates:
-            batch = row["batch"]
-            spec = json.loads(self.one("SELECT spec FROM batches WHERE id=?", batch)[0])
+        # All score groups share the original array's concurrency limit.
+        scores = scoring.Scores(self)
+        excluded = set()
+        for group in scores.groups():
+            batch = group.batch
+            if batch in excluded:
+                continue
+            spec = scores.resources(batch)
             reasons, limit = self.constraints(batch, spec, node, cfg, remaining, devices, slots)
             if reasons:
+                excluded.add(batch)
                 continue
-            jobs = list(self.sql("""SELECT id,attempt FROM jobs WHERE batch=? AND status='PENDING'
-                                  ORDER BY id LIMIT ?""", (batch, limit)))
-            for job in jobs:
+            for job, age in scores.take(group, limit):
                 if len(devices) < spec["gpus"] or any(remaining[k] < spec[k] for k in remaining):
                     break
                 for k in remaining:
@@ -315,7 +331,11 @@ class Queue:
                          updated=?,detail='' WHERE id=?""", (node, attempt, token, gpu_ids, now, job["id"]))
                 self.sql("""INSERT INTO attempts(token,job,number,node,assigned,gpu_ids)
                          VALUES(?,?,?,?,?,?)""", (token, job["id"], attempt, node, now, gpu_ids))
-                self.event("ASSIGNED", node, job["id"])
+                if age:
+                    self.sql("""INSERT INTO task_priority(job,assigned_bonus) VALUES(?,?)
+                             ON CONFLICT(job) DO UPDATE SET assigned_bonus=excluded.assigned_bonus""",
+                             (job["id"], age))
+                self.event("ASSIGNED", f"{node} score={group.score}", job["id"])
                 slots -= 1
                 if not slots:
                     return
@@ -404,6 +424,7 @@ class Queue:
                       FAILURE_LIMIT))
         self.event(outcome, f"attempt {job['attempt']} exit {receipt['exit_code']}", job["id"])
         if outcome in ("FAILED", "TIMEOUT") and job["attempt"] <= spec["retries"]:
+            self.sql("UPDATE task_priority SET assigned_bonus=0 WHERE job=?", (job["id"],))
             self.sql("""UPDATE jobs SET status='PENDING',node=NULL,token=NULL,gpu_ids=NULL,
                      updated=?,detail='Retry after process failure' WHERE id=?""", (now, job["id"]))
             self.event("RETRY", job=job["id"])

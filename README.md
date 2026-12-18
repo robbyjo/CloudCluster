@@ -1,10 +1,14 @@
-# CloudCluster 0.3
+# CloudCluster 0.4
 
 CloudCluster is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
 
 CloudCluster queues trusted Bash jobs on existing Linux machines. Its coordinator stores jobs, reservations and verified results on one persistent disk. Each worker pulls tasks over SSH and keeps a local copy of its work through coordinator downtime. No coordinator daemon or additional listening port is required.
 
 **Deployment starts drained.** The irQTL adapter observes existing GCP reports. Its output never enrolls machines or gives CloudCluster permission to use capacity. The existing irQTL dispatchers keep their own queues. See [irQTL integration](docs/irqtl.md), [job options](docs/submission.md) and [operations and recovery](docs/operations.md).
+
+## Task priority
+
+`ccq submit --nice -5 job.sh` gives a task five extra points. Use `ccq sprio` to see the score breakdown and `ccq renice 42 --nice 10` to move pending task 42 down the queue. The highest score among tasks that fit runs first. Existing jobs keep their launch grants. See [task priority](docs/priority.md) for arrays, optional waiting-time credit and Slurm comparisons.
 
 ## Software updates and reboots
 
